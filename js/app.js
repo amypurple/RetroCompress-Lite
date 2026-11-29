@@ -207,6 +207,7 @@ export class RetroCompressApp {
             if (session !== this.session || this.entries.get(codecId) !== entry) return;
             entry.compressTime = outcome.compressTime;
             entry.decompressTime = outcome.decompressTime;
+            entry.z80DecodeTiming = outcome.z80DecodeTiming;
             entry.error = outcome.error;
             if (outcome.compressed && outcome.valid) {
                 entry.state = 'done';
@@ -567,6 +568,11 @@ export class RetroCompressApp {
                 ['Unpack time (JS, best run)', Utils.formatDuration(entry.decompressTime)],
                 ['CRC-32 of the packed file', Utils.formatCrc32(Utils.calculateCrc32(entry.compressed))]
             );
+            const labels = { direct: 'Direct to VRAM', ram: 'Decode to RAM', 'ram-upload': 'RAM + VRAM upload' };
+            for (const [path, timing] of Object.entries(entry.z80DecodeTiming || {})) {
+                const buffer = timing.stagingBytes ? `; ${timing.stagingBytes.toLocaleString()} B staging buffer` : '';
+                facts.push([labels[path], `~${timing.totalCycles.toLocaleString()} Z80 T-states${buffer}. ${timing.target}; ${timing.evidence}.`]);
+            }
         }
 
         const list = el('dl', { class: 'facts' });

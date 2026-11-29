@@ -6,6 +6,7 @@
  */
 
 import { getCodecInstance } from './codecConfig.js';
+import { summarizeCodecDecodeTiming } from './timing/codecDecodeTiming.js';
 
 /** Make sure a codec result is a Uint8Array that owns exactly its bytes. */
 function toOwnedBytes(value) {
@@ -93,6 +94,9 @@ export async function roundTrip(codecId, input) {
             outcome.error = 'Unpacked data does not match the original';
         } else {
             outcome.decompressTime = await measureUnpack(codec, outcome.compressed, outcome.decompressTime);
+            outcome.z80DecodeTiming = summarizeCodecDecodeTiming(codecId, [
+                { name: 'file', bytes: outcome.compressed, outputBytes: input.length }
+            ]);
         }
     } catch (error) {
         outcome.decompressTime = performance.now() - start;

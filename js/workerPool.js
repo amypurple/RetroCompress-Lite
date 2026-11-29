@@ -131,7 +131,7 @@ export class CodecPool {
     _spawn() {
         let worker;
         try {
-            worker = new Worker(new URL('./codecWorker.js', import.meta.url), { type: 'module' });
+            worker = new Worker(new URL('./codecWorker.js?v=20261129-z80-timing', import.meta.url), { type: 'module' });
         } catch (error) {
             this._fallBackToPage();
             return null;
@@ -220,7 +220,7 @@ export class CodecPool {
         if (this.localBusy) return;
         this.localBusy = true;
         try {
-            const runner = await import('./codecRunner.js');
+            const runner = await import('./codecRunner.js?v=20261129-z80-timing');
             while (this.queue.length > 0) {
                 const job = this.queue.shift();
                 if (job.onStart) job.onStart();

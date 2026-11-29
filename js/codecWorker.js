@@ -8,7 +8,7 @@
  * Response: { id, ok: true, value } or { id, ok: false, error }
  */
 
-import { roundTrip, unpack } from './codecRunner.js';
+import { roundTrip, unpack } from './codecRunner.js?v=20261129-z80-timing';
 
 self.onmessage = async (event) => {
     const { id, op, codecId, bytes } = event.data;

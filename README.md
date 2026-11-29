@@ -2,6 +2,14 @@
 
 A modern, extensible compression tool for classic 8-bit compression algorithms with a clean modular architecture.
 
+Result details distinguish **browser unpack time** from estimated **Z80
+cycles** for direct VRAM, RAM decode, and RAM decode plus OS7 upload. Cycle
+models apply to the measured GearColeco NTSC/SGM routines with display and
+NMI off and realistic VDP timing, for supported streams of 1 to 6,144
+decoded bytes. Some RAM paths use benchmark adapters. These are not
+hardware or ADAM guarantees. Out-of-scope streams still compress normally
+but do not show a Z80 estimate.
+
 ## 🏗️ Architecture Overview
 
 The application is now structured with a modular design for easy maintenance and extension:
