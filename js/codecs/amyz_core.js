@@ -6,12 +6,15 @@
  * Internal module used by amyz.js; see SPEC.md for the format.
  */
 
+import { optimizeZX } from './zxOptimal.js';
+
 const NBUCKETS = 15;
 const END_INDEX = 15;
 const MAX_OFFSET = 16383;           // TMS9918A VRAM is 16 KB
 const INF = 0x3fffffff;
 const DEFAULT_WIDTHS = [0, 1, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13];
 const MAX_PASSES = 8;
+const MAX_DECODED = 4 * 1024 * 1024;   // decoder safety limit
 
 const INDEX_GAMMA = false; // research knob (gamma-coded index), off in the AMYZ format;
 const idxBits = (k) => (INDEX_GAMMA ? gammaBits(k + 1) : 4);
@@ -56,60 +59,7 @@ function offsetCosts(t) {
 export function optimize(input, t) {
     const n = input.length; const ocost = offsetCosts(t);
     let cover = 0; while (cover + 1 <= MAX_OFFSET && ocost[cover + 1] < INF) cover++;
-    const size = Math.min(Math.max(n - 1, 1), cover) + 1;
-    const lastLiteral = new Array(size).fill(null);
-    const lastMatch = new Array(size).fill(null);
-    const matchLength = new Int32Array(size);
-    const optimal = new Array(n).fill(null);
-    const bestLength = new Int32Array(n + 2);
-    if (n > 2) bestLength[2] = 2;
-    lastMatch[1] = { bits: -1, index: -1, offset: 1, chain: null };
-    for (let index = 0; index < n; index++) {
-        const maxOffset = Math.min(Math.max(index, 1), cover);
-        let best = null; let bestLengthSize = 2;
-        for (let offset = 1; offset <= maxOffset; offset++) {
-            if (index !== 0 && index >= offset && input[index] === input[index - offset]) {
-                const lit = lastLiteral[offset];
-                if (lit !== null) {
-                    const bits = lit.bits + 1 + gammaBits(index - lit.index);
-                    const blk = { bits, index, offset, chain: lit };
-                    lastMatch[offset] = blk;
-                    if (best === null || best.bits > bits) best = blk;
-                }
-                if (++matchLength[offset] > 1) {
-                    if (bestLengthSize < matchLength[offset]) {
-                        let bits = optimal[index - bestLength[bestLengthSize]].bits + gammaBits(bestLength[bestLengthSize] - 1);
-                        do {
-                            bestLengthSize++;
-                            const bits2 = optimal[index - bestLengthSize].bits + gammaBits(bestLengthSize - 1);
-                            if (bits2 <= bits) { bestLength[bestLengthSize] = bestLengthSize; bits = bits2; }
-                            else bestLength[bestLengthSize] = bestLength[bestLengthSize - 1];
-                        } while (bestLengthSize < matchLength[offset]);
-                    }
-                    const length = bestLength[matchLength[offset]];
-                    const bits = optimal[index - length].bits + ocost[offset] + gammaBits(length - 1);
-                    const lm = lastMatch[offset];
-                    if (lm === null || lm.index !== index || lm.bits > bits) {
-                        const blk = { bits, index, offset, chain: optimal[index - length] };
-                        lastMatch[offset] = blk;
-                        if (best === null || best.bits > bits) best = blk;
-                    }
-                }
-            } else {
-                matchLength[offset] = 0;
-                const lm = lastMatch[offset];
-                if (lm !== null) {
-                    const length = index - lm.index;
-                    const bits = lm.bits + 1 + gammaBits(length) + 8 * length;
-                    const blk = { bits, index, offset: 0, chain: lm };
-                    lastLiteral[offset] = blk;
-                    if (best === null || best.bits > bits) best = blk;
-                }
-            }
-        }
-        optimal[index] = best;
-    }
-    return optimal[n - 1];
+    return optimizeZX(input, 0, cover, ocost);
 }
 
 /** block chain -> tokens [kind, a, b]: ['lit', start, len] | ['rep', len] | ['new', offset, len] */
@@ -195,18 +145,25 @@ export function fitTable(hist) {
 }
 
 /** Exomizer-style passes: parse all files with a table, refit the table, repeat; keep the best */
-export function fitGroup(datas, passes = MAX_PASSES, start = null) {
+/** `cache` (optional Map) lets several fits over the same data share the parse of a table they
+ *  both reach; a parse depends only on the data and the table, so results are unchanged. */
+export function fitGroup(datas, passes = MAX_PASSES, start = null, cache = null) {
     let t = start || { widths: DEFAULT_WIDTHS.slice(), bases: widthsToBases(DEFAULT_WIDTHS) };
     let best = null; const seen = new Set();
     for (let p = 0; p < passes; p++) {
         const key = t.widths.join(',') + '/' + t.bases.join(','); if (seen.has(key)) break; seen.add(key);
-        const hist = new Map(); const streams = [];
-        for (const d of datas) {
-            const toks = d.length ? chainToTokens(optimize(d, t)) : [];
-            for (const x of toks) if (x[0] === 'new') hist.set(x[1], (hist.get(x[1]) || 0) + 1);
-            streams.push(encodeTokens(d, toks, t));
+        let parsed = cache ? cache.get(key) : undefined;
+        if (!parsed) {
+            const hist = new Map(); const streams = [];
+            for (const d of datas) {
+                const toks = d.length ? chainToTokens(optimize(d, t)) : [];
+                for (const x of toks) if (x[0] === 'new') hist.set(x[1], (hist.get(x[1]) || 0) + 1);
+                streams.push(encodeTokens(d, toks, t));
+            }
+            parsed = { hist, streams, size: streams.reduce((a, s) => a + s.length, 0) };
+            if (cache) cache.set(key, parsed);
         }
-        const size = streams.reduce((a, s) => a + s.length, 0);
+        const { hist, streams, size } = parsed;
         if (best === null || size < best.size) best = { size, t, streams, passes: p + 1 };
         else break;
         t = fitTable(hist);
@@ -216,13 +173,15 @@ export function fitGroup(datas, passes = MAX_PASSES, start = null) {
 
 export function decodeStream(z, widths, bases, start = 0) {
     let i = start, mask = 0, cur = 0; const out = [];
-    const bit = () => { if (mask === 0) { cur = z[i++]; mask = 0x80; } const r = cur & mask ? 1 : 0; mask >>= 1; return r; };
+    // a truncated or corrupt stream must fail instead of reading zeros forever or filling memory
+    const next = () => { if (i >= z.length) throw new Error('Truncated AMYZ stream'); return z[i++]; };
+    const bit = () => { if (mask === 0) { cur = next(); mask = 0x80; } const r = cur & mask ? 1 : 0; mask >>= 1; return r; };
     const bits = (n) => { let v = 0; for (let k = 0; k < n; k++) v = v << 1 | bit(); return v; };
     const gamma = () => { let v = 1; while (!bit()) v = v << 1 | bit(); return v; };
     let last = 1; let state = 0; // 0 literals, 1 repeat, 2 new
     for (;;) {
         if (state === 0) {
-            const n = gamma(); for (let k = 0; k < n; k++) out.push(z[i++]);
+            const n = gamma(); for (let k = 0; k < n; k++) out.push(next());
             state = bit() ? 2 : 1;
         } else {
             let n;
@@ -231,6 +190,8 @@ export function decodeStream(z, widths, bases, start = 0) {
                 const k = INDEX_GAMMA ? gamma() - 1 : bits(4); if (k === END_INDEX) return new Uint8Array(out);
                 last = bases[k] + bits(widths[k]); n = gamma() + 1;
             }
+            if (last > out.length) throw new Error('Invalid AMYZ offset');
+            if (out.length + n > MAX_DECODED) throw new Error('AMYZ output exceeds the size limit');
             for (let k = 0; k < n; k++) out.push(out[out.length - last]);
             state = bit() ? 2 : 0;
         }

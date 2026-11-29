@@ -8,10 +8,16 @@ The application is now structured with a modular design for easy maintenance and
 
 ```
 RetroCompress Lite/
-├── index.html                    # Main HTML file
+├── index.html                    # Page markup only (no inline script or style)
+├── css/
+│   └── style.css                 # All styles
 ├── js/
-│   ├── codecConfig.js            # Codec configuration and loading system
-│   ├── app.js                    # Main application logic
+│   ├── main.js                   # Page start-up: codec picker, file input, drag and drop
+│   ├── app.js                    # File workflow and the results board
+│   ├── workerPool.js             # Pool of Web Workers: queue, cancel, timeout, page fallback
+│   ├── codecWorker.js            # The worker itself (module worker)
+│   ├── codecRunner.js            # Pack / unpack / verify jobs, shared by worker and fallback
+│   ├── codecConfig.js            # Codec configuration and lazy loading
 │   ├── utils.js                  # Utility functions
 │   └── codecs/                   # Individual codec modules
 │       ├── aplib.js              # aPLib compression codec
@@ -25,6 +31,7 @@ RetroCompress Lite/
 │       ├── pletter.js            # Pletter 0.5 codec
 │       ├── zx7.js                # ZX7 optimal compression codec
 │       ├── zx0.js                # ZX0 modern v2 codec
+│       ├── zxOptimal.js          # Shared optimal parser for ZX0, ZX0 Classic, ZX1 and AMYZ
 │       ├── zx1.js                # ZX1 optimal codec
 │       ├── zx2.js                # ZX2 compact short-offset codec
 │       ├── zx0classic.js         # ZX0 Classic v1 codec
@@ -240,10 +247,34 @@ Test your codec against established formats
 
 ## 📈 Performance Considerations
 
-- **Asynchronous Processing**: All codecs use async/await
-- **Memory Management**: Large files handled efficiently
-- **Progress Indication**: Visual feedback during processing
-- **Error Recovery**: Graceful handling of codec failures
+- **Web Workers**: every codec job runs in a module worker (`js/codecWorker.js`), several in
+  parallel, so the page never freezes. A job can be skipped, stopped, or times out
+  (`settings.codecTimeoutMs`); its worker is terminated and replaced. Browsers without
+  module workers run the same jobs on the page, one at a time.
+- **Lazy codecs**: a codec module is loaded, and its buffers allocated, only when a job needs it.
+- **Quick codecs first**: `settings.slowCodecs` are scheduled last so results appear at once.
+- **Verification**: each packed stream is unpacked in the worker and compared byte for byte.
+
+## Security Notes
+
+- `index.html` carries a Content Security Policy: only same-origin scripts, workers and
+  styles, plus Google Fonts. No inline script, no `eval`, no network access from scripts.
+  VS Code Live Server injects an inline reload script that the policy blocks; reload by
+  hand, or remove the `<meta http-equiv="Content-Security-Policy">` tag while developing.
+- The page is built with DOM nodes and `textContent`; file names and codec error messages
+  are never parsed as HTML.
+- `settings.maxFileSize` is checked before a file is read. Download names are sanitised.
+- Decoders reject truncated streams and oversized outputs instead of looping or filling
+  memory, and they run in a worker with a time limit (`settings.decodeTimeoutMs`).
+
+## Tests
+
+```
+node tests/test-all-codecs.mjs       # every codec, round-trips and regressions
+node tests/test-added-codecs.mjs
+node tests/test-exomizer2-codec.mjs
+node tests/test-msc1-codec.mjs
+```
 
 ## 🔍 Debugging
 

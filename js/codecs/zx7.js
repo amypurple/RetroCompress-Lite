@@ -12,41 +12,13 @@ export class ZX7Codec {
         this.BIT_OFFSET2 = 11;
         this.MAX_OFFSET1 = 128;
         this.MAX_OFFSET2 = this.MAX_OFFSET1 + 2048;
+        // Largest output the decoder will produce before giving up on a stream.
+        this.MAX_OUTPUT = 4 * 1024 * 1024;
 
-        this.dataDest = new Uint8Array(512 * 1024);
-        this.optimals = null;
-        this.matches = new Array(65536);
-        this.matchPool = [];
-        this.matchPoolIndex = 0;
+        this.dataDest = null;
         this.indexDest = 0;
         this.bitMask = 0;
         this.bitIndex = 0;
-    }
-
-    _allocateMatch() {
-        if (this.matchPoolIndex >= this.matchPool.length) {
-            this.matchPool.push({ index: 0, next: null });
-        }
-        return this.matchPool[this.matchPoolIndex++];
-    }
-
-    _resetMatchPool() {
-        this.matchPoolIndex = 0;
-        for (let i = 0; i < 65536; i++) {
-            this.matches[i] = { index: 0, next: null };
-        }
-    }
-
-    _insertMatch(matchHead, index) {
-        const newMatch = this._allocateMatch();
-        newMatch.index = matchHead.index;
-        newMatch.next = matchHead.next;
-        matchHead.index = index;
-        matchHead.next = newMatch;
-    }
-
-    _flushMatch(match) {
-        match.next = null;
     }
 
     _writeByte(value) {
@@ -130,102 +102,111 @@ export class ZX7Codec {
         return bits + 1 + (offset > this.MAX_OFFSET1 ? this.BIT_OFFSET2 : this.BIT_OFFSET1);
     }
 
+    /**
+     * Optimal parse, same decisions as the reference ZX7 optimizer.
+     *
+     * Candidates are visited nearest first and only lengths longer than the
+     * best so far are costed, as in the reference. A candidate that cannot
+     * beat the best length is now rejected with one or two byte compares
+     * instead of re-walking the whole match, which removes the
+     * O(n * window * length) behaviour on long runs.
+     */
+    _parse(input) {
+        const n = input.length;
+        const bits = new Int32Array(n);
+        const offsets = new Int32Array(n);
+        const lens = new Int32Array(n);
+        const heads = new Int32Array(65536).fill(-1);
+        const prev = new Int32Array(n);
+        const MAX_LEN = this.MAX_LEN;
+        const MAX_OFFSET1 = this.MAX_OFFSET1;
+        const MAX_OFFSET2 = this.MAX_OFFSET2;
+
+        // gamma[len] = bits of the Elias-gamma code of (len - 1)
+        const gamma = new Uint8Array(n + 2);
+        for (let len = 2; len < gamma.length; len++) gamma[len] = this._eliasGammaBits(len - 1);
+
+        bits[0] = 8;
+        lens[0] = 1;
+
+        for (let i = 1; i < n; i++) {
+            let best = bits[i - 1] + 1 + 8;
+            let bestOffset = 0;
+            let bestLength = 1;
+
+            const key = (input[i - 1] << 8) | input[i];
+            let longest = 1;
+            for (let pos = heads[key]; pos !== -1 && longest < MAX_LEN; pos = prev[pos]) {
+                const offset = i - pos;
+                if (offset > MAX_OFFSET2) break;
+                // A match ending at i with this offset is at most pos + 1 bytes long.
+                if (pos + 1 <= longest) continue;
+
+                if (longest >= 2) {
+                    if (input[i - longest] !== input[pos - longest]) continue;
+                    let same = 2;
+                    while (same < longest && input[i - same] === input[pos - same]) same++;
+                    if (same < longest) continue;
+                }
+
+                let matched = longest < 2 ? 2 : longest + 1;
+                while (matched < MAX_LEN && pos >= matched && input[i - matched] === input[pos - matched]) matched++;
+
+                const offsetBits = 1 + 1 + (offset > MAX_OFFSET1 ? this.BIT_OFFSET2 : this.BIT_OFFSET1);
+                for (let len = longest + 1; len <= matched; len++) {
+                    const cost = bits[i - len] + gamma[len] + offsetBits;
+                    if (best > cost) {
+                        best = cost;
+                        bestOffset = offset;
+                        bestLength = len;
+                    }
+                }
+                longest = matched;
+            }
+
+            prev[i] = heads[key];
+            heads[key] = i;
+            bits[i] = best;
+            offsets[i] = bestOffset;
+            lens[i] = bestLength;
+        }
+
+        return { offsets, lens };
+    }
+
     async compress(data, options = {}) {
         if (data.length === 0) return new Uint8Array([]);
 
-        const dataSrc = new Uint8Array(data);
-        const indexSrc = data.length;
+        const input = data instanceof Uint8Array ? data : new Uint8Array(data);
+        const n = input.length;
+        const { offsets, lens } = this._parse(input);
 
-        this.optimals = new Array(indexSrc);
-        for (let i = 0; i < indexSrc; i++) {
-            this.optimals[i] = { bits: 0, offset: 0, len: 0 };
+        // Keep only the tokens that are on the chosen path.
+        const tokenAt = new Uint8Array(n);
+        for (let i = n - 1; i >= 1;) {
+            tokenAt[i] = 1;
+            i -= lens[i];
         }
 
-        this._resetMatchPool();
+        this.dataDest = new Uint8Array(n + (n >> 3) + 64);
         this.indexDest = 0;
         this.bitMask = 0;
         this.bitIndex = 0;
 
-        this.optimals[0].bits = 8;
-        this.optimals[0].offset = 0;
-        this.optimals[0].len = 1;
-
-        for (let i = 1; i < indexSrc; i++) {
-            this.optimals[i].bits = this.optimals[i - 1].bits + 1 + 8;
-            this.optimals[i].offset = 0;
-            this.optimals[i].len = 1;
-
-            let j = this.MAX_OFFSET2;
-            if (j > i) j = i;
-
-            for (let k = 1; k <= j; k++) {
-                if (dataSrc[i] === dataSrc[i - k]) {
-                    const tempBits = this.optimals[i - 1].bits + this._countBits(k, 1);
-                    if (tempBits < this.optimals[i].bits) {
-                        this.optimals[i].bits = tempBits;
-                        this.optimals[i].len = 1;
-                        this.optimals[i].offset = k;
-                        break;
-                    }
-                }
-            }
-
-            const matchIndex = (dataSrc[i - 1] << 8) | dataSrc[i];
-            let bestLen = 1;
-            let match = this.matches[matchIndex];
-
-            while (match.next !== null && bestLen < this.MAX_LEN) {
-                const offset = i - match.index;
-                if (offset > this.MAX_OFFSET2) {
-                    this._flushMatch(match);
-                    break;
-                }
-
-                let len;
-                for (len = 2; len <= this.MAX_LEN; len++) {
-                    if (len > bestLen) {
-                        bestLen = len;
-                        const tempBits = this.optimals[i - len].bits + this._countBits(offset, len);
-                        if (this.optimals[i].bits > tempBits) {
-                            this.optimals[i].bits = tempBits;
-                            this.optimals[i].offset = offset;
-                            this.optimals[i].len = len;
-                        }
-                    }
-                    if (i < offset + len || dataSrc[i - len] !== dataSrc[i - len - offset]) {
-                        break;
-                    }
-                }
-                match = match.next;
-            }
-
-            this._insertMatch(this.matches[matchIndex], i);
-        }
-
-        let i = indexSrc - 1;
-        while (i > 1) {
-            const len = this.optimals[i].len;
-            for (let j = i - 1; j > i - len; j--) {
-                this.optimals[j].offset = 0;
-                this.optimals[j].len = 0;
-            }
-            i = i - len;
-        }
-
-        this._writeByte(dataSrc[0]);
-        for (let i = 1; i < indexSrc; i++) {
-            if (this.optimals[i].len > 0) {
-                const index = i - this.optimals[i].len + 1;
-                if (this.optimals[i].offset === 0) {
-                    this._writeLiteral(dataSrc[index]);
-                } else {
-                    this._writeDoublet(this.optimals[i].len, this.optimals[i].offset);
-                }
+        this._writeByte(input[0]);
+        for (let i = 1; i < n; i++) {
+            if (tokenAt[i] === 0) continue;
+            if (offsets[i] === 0) {
+                this._writeLiteral(input[i]);
+            } else {
+                this._writeDoublet(lens[i], offsets[i]);
             }
         }
         this._writeEnd();
 
-        return new Uint8Array(this.dataDest.slice(0, this.indexDest));
+        const result = this.dataDest.slice(0, this.indexDest);
+        this.dataDest = null;
+        return result;
     }
 
     async decompress(compressedData, options = {}) {
@@ -320,6 +301,9 @@ export class ZX7Codec {
 
                 if (offset > output.length) {
                     throw new Error(`Invalid offset: ${offset} > ${output.length}`);
+                }
+                if (output.length + length > this.MAX_OUTPUT) {
+                    throw new Error('ZX7 output exceeds the size limit');
                 }
 
                 for (let i = 0; i < length; i++) {

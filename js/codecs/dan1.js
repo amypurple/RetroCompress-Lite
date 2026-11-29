@@ -38,9 +38,10 @@ export class DAN1Codec {
     this.RLE_MIN = 27;
     this.RLE_RANGE = 256; // stored len = actualLen - 27 in one byte
 
-    // Workspace buffers
-    this.data_src  = new Uint8Array(this.MAX);
-    this.data_dest = new Uint8Array(this.MAX * 2); // generous for worst-case literal output
+    // Workspace buffers and parser tables are created on first use (see
+    // _ensure), so loading the codec costs nothing.
+    this.data_src  = null;
+    this.data_dest = null;
 
     this.index_src = 0;
     this.index_dest = 0;
@@ -50,12 +51,11 @@ export class DAN1Codec {
     this.bit_index = 0; // byte index holding the bitfield we are writing/reading
 
     // Match structures (array-based hash chains on 2-byte keys)
-    this.match_heads = new Int32Array(65536);
-    this.match_prev  = new Int32Array(this.MAX);
+    this.match_heads = null;
+    this.match_prev  = null;
 
     // Optimal parsing states (single subset, unlike DAN3)
-    this.optimals = new Array(this.MAX);
-    for (let i = 0; i < this.MAX; i++) this.optimals[i] = { bits: 0, offset: 0, len: 0 };
+    this.optimals = [];
 
     // Flags
     this.bVerbose = false;
@@ -63,6 +63,17 @@ export class DAN1Codec {
   }
 
   /* ========================= Utility I/O ========================= */
+  /** Allocate the buffers, and parser state for `positions` input bytes. */
+  _ensure(positions) {
+    if (this.data_src === null) {
+      this.data_src  = new Uint8Array(this.MAX);
+      this.data_dest = new Uint8Array(this.MAX * 2); // generous for worst-case literal output
+      this.match_heads = new Int32Array(65536);
+      this.match_prev  = new Int32Array(this.MAX);
+    }
+    while (this.optimals.length < positions) this.optimals.push({ bits: 0, offset: 0, len: 0 });
+  }
+
   _resetWriter() {
     this.index_dest = 0;
     this.bit_mask = 0;
@@ -299,6 +310,7 @@ export class DAN1Codec {
     this.bVerbose = !!options.verbose;
 
     // Load input
+    this._ensure(inputData.length);
     this.index_src = inputData.length;
     this.data_src.set(inputData.subarray(0, this.index_src));
 
@@ -407,7 +419,11 @@ export class DAN1Codec {
   async decompress(compressed) {
     if (!(compressed instanceof Uint8Array)) compressed = new Uint8Array(compressed);
 
+    if (compressed.length > this.MAX) throw new Error(`DAN1 decode error: input exceeds ${this.MAX} bytes`);
+
     // Load source
+    this._ensure(0);
+    this.data_src.fill(0);
     this.data_src.set(compressed);
     this.index_src = 0;
     this.index_dest = 0;
@@ -431,6 +447,7 @@ export class DAN1Codec {
         const value = this._readOffset(len); // value == (offset-1)
         const from = this.index_dest - value - 1;
         if (from < 0) throw new Error("DAN1 decode error: negative source offset");
+        if (this.index_dest + len > this.data_dest.length) throw new Error("DAN1 decode error: output exceeds buffer");
         for (let i = 0; i < len; i++) this.data_dest[this.index_dest + i] = this.data_dest[from + i];
         this.index_dest += len;
         continue;

@@ -1,0 +1,817 @@
+/*
+ * RetroCompress Lite
+ *
+ * Contents
+ *   1. Tokens
+ *   2. Base
+ *   3. Layout and panels
+ *   4. Buttons and form controls
+ *   5. Masthead
+ *   6. File drop zone
+ *   7. Codec picker
+ *   8. Source panel
+ *   9. High-score board
+ *  10. Status line and drop overlay
+ *  11. Small screens
+ *  12. Reduced motion
+ *
+ * Touch: every control is at least 48px tall, nothing depends on hover,
+ * and double-tap zoom is turned off on controls only (touch-action).
+ */
+
+/* 1. Tokens ---------------------------------------------------------------- */
+
+:root {
+    --ink: #0a0d1f;
+    --panel: #121834;
+    --panel-raised: #1a2247;
+    --line: #2f3b72;
+    --text: #f2f5ff;
+    --text-dim: #a9b8ea;
+    --cyan: #64e0ff;
+    --magenta: #ff7ae6;
+    --yellow: #ffd76c;
+    --lime: #57ffb0;
+    --red: #ff6b8e;
+
+    --font-display: 'Press Start 2P', 'Courier New', monospace;
+    --font-body: 'VT323', 'Courier New', monospace;
+
+    --step-small: 1.125rem;
+    --step-body: 1.375rem;
+    --step-large: 1.75rem;
+    --step-figure: 2.25rem;
+
+    --space-1: 0.25rem;
+    --space-2: 0.5rem;
+    --space-3: 0.75rem;
+    --space-4: 1rem;
+    --space-5: 1.5rem;
+    --space-6: 2rem;
+
+    --radius: 6px;
+    --target: 48px; /* minimum height of anything tappable */
+
+    color-scheme: dark;
+}
+
+/* 2. Base ------------------------------------------------------------------ */
+
+*,
+*::before,
+*::after {
+    box-sizing: border-box;
+}
+
+/* The hidden attribute must win over any display value set below. */
+[hidden] {
+    display: none !important;
+}
+
+html {
+    -webkit-text-size-adjust: 100%;
+    text-size-adjust: 100%;
+}
+
+body {
+    margin: 0;
+    background: var(--ink);
+    color: var(--text);
+    font-family: var(--font-body);
+    font-size: var(--step-body);
+    line-height: 1.25;
+    -webkit-tap-highlight-color: transparent;
+}
+
+h1,
+h2,
+h3,
+p,
+dl,
+dd,
+ol,
+pre {
+    margin: 0;
+}
+
+ol {
+    padding: 0;
+    list-style: none;
+}
+
+a {
+    color: var(--cyan);
+    text-underline-offset: 0.2em;
+}
+
+code {
+    font-family: inherit;
+    color: var(--yellow);
+}
+
+:focus-visible {
+    outline: 3px solid var(--yellow);
+    outline-offset: 3px;
+}
+
+.visually-hidden {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    margin: -1px;
+    padding: 0;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+    border: 0;
+}
+
+.tone-good {
+    color: var(--lime);
+}
+
+.tone-bad {
+    color: var(--red);
+}
+
+/* 3. Layout and panels ----------------------------------------------------- */
+
+.page {
+    width: min(60rem, 100%);
+    margin: 0 auto;
+    padding: var(--space-5) max(var(--space-4), env(safe-area-inset-right)) calc(var(--space-6) * 3) max(var(--space-4), env(safe-area-inset-left));
+}
+
+main {
+    display: grid;
+    gap: var(--space-5);
+}
+
+.panel {
+    padding: var(--space-5);
+    background: var(--panel);
+    border: 2px solid var(--line);
+    border-radius: var(--radius);
+}
+
+.panel-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--space-3);
+    margin-bottom: var(--space-4);
+}
+
+.panel-head h2,
+.codec-panel-title {
+    font-family: var(--font-display);
+    font-size: 1rem;
+    font-weight: 400;
+    line-height: 1.5;
+    color: var(--magenta);
+}
+
+.panel-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--space-3);
+    margin-top: var(--space-4);
+}
+
+.panel-actions:empty {
+    display: none;
+}
+
+.footer {
+    margin-top: var(--space-6);
+    color: var(--text-dim);
+    font-size: var(--step-small);
+}
+
+/* Label and value pairs */
+.facts {
+    display: grid;
+    grid-template-columns: max-content 1fr;
+    gap: var(--space-1) var(--space-4);
+}
+
+.facts dt {
+    color: var(--text-dim);
+}
+
+.facts dd {
+    overflow-wrap: anywhere;
+    user-select: text;
+}
+
+/* Hex dumps */
+.dump {
+    max-height: 14rem;
+    margin-top: var(--space-3);
+    padding: var(--space-3);
+    overflow: auto;
+    background: var(--ink);
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    color: var(--cyan);
+    font-family: var(--font-body);
+    font-size: var(--step-small);
+    line-height: 1.2;
+    user-select: text;
+}
+
+/* 4. Buttons and form controls -------------------------------------------- */
+
+.button {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-height: var(--target);
+    padding: var(--space-2) var(--space-4);
+    background: var(--panel-raised);
+    border: 2px solid var(--cyan);
+    border-radius: var(--radius);
+    color: var(--cyan);
+    font-family: var(--font-body);
+    font-size: var(--step-body);
+    line-height: 1;
+    cursor: pointer;
+    touch-action: manipulation;
+    user-select: none;
+}
+
+.button:active {
+    transform: translateY(2px);
+    background: var(--line);
+}
+
+.button-primary {
+    background: var(--lime);
+    border-color: var(--lime);
+    color: var(--ink);
+}
+
+.button-primary:active {
+    background: var(--text);
+}
+
+.button-quiet {
+    border-color: var(--line);
+    color: var(--text);
+}
+
+@media (hover: hover) {
+    .button:hover {
+        border-color: var(--text);
+    }
+}
+
+.sort {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--space-2);
+    color: var(--text-dim);
+}
+
+.sort select {
+    min-height: var(--target);
+    padding: 0 var(--space-3);
+    background: var(--panel-raised);
+    border: 2px solid var(--line);
+    border-radius: var(--radius);
+    color: var(--text);
+    font-family: var(--font-body);
+    font-size: var(--step-body);
+    touch-action: manipulation;
+}
+
+/* 5. Masthead -------------------------------------------------------------- */
+
+.masthead {
+    margin-bottom: var(--space-5);
+}
+
+.masthead h1 {
+    font-family: var(--font-display);
+    font-size: clamp(1.25rem, 5vw, 2.25rem);
+    font-weight: 400;
+    line-height: 1.4;
+    color: var(--cyan);
+    /* A hard offset shadow, like a sprite drawn twice */
+    text-shadow: 3px 3px 0 #3f17a2;
+}
+
+.masthead-lead {
+    margin-top: var(--space-3);
+    font-size: var(--step-large);
+    line-height: 1.1;
+}
+
+.masthead-credit {
+    margin-top: var(--space-2);
+    color: var(--text-dim);
+    font-size: var(--step-small);
+}
+
+/* 6. File drop zone -------------------------------------------------------- */
+
+.drop-zone {
+    display: grid;
+    gap: var(--space-2);
+    padding: var(--space-5);
+    background: var(--panel-raised);
+    border: 3px dashed var(--cyan);
+    border-radius: var(--radius);
+    cursor: pointer;
+    touch-action: manipulation;
+}
+
+.drop-zone:focus-within {
+    outline: 3px solid var(--yellow);
+    outline-offset: 3px;
+}
+
+.drop-zone:active {
+    border-style: solid;
+}
+
+.drop-zone-title {
+    font-family: var(--font-display);
+    font-size: 1rem;
+    line-height: 1.5;
+    color: var(--cyan);
+}
+
+.drop-zone-hint {
+    color: var(--text-dim);
+}
+
+.drop-zone-file {
+    color: var(--yellow);
+    overflow-wrap: anywhere;
+}
+
+.privacy-note {
+    margin-top: var(--space-3);
+    color: var(--text-dim);
+    font-size: var(--step-small);
+}
+
+/* 7. Codec picker ---------------------------------------------------------- */
+
+.codec-panel {
+    padding: 0;
+}
+
+.codec-panel summary {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--space-3);
+    min-height: calc(var(--target) + var(--space-4));
+    padding: var(--space-3) var(--space-5);
+    cursor: pointer;
+    list-style: none;
+    touch-action: manipulation;
+    user-select: none;
+}
+
+.codec-panel summary::-webkit-details-marker {
+    display: none;
+}
+
+/* Open/closed indicator drawn as a plus that turns into a minus */
+.codec-panel summary::after {
+    content: '+';
+    order: 3;
+    font-family: var(--font-display);
+    font-size: 1rem;
+    color: var(--cyan);
+}
+
+.codec-panel[open] summary::after {
+    content: '-';
+}
+
+.codec-panel-count {
+    margin-left: auto;
+    color: var(--text-dim);
+}
+
+.codec-panel-body {
+    padding: 0 var(--space-5) var(--space-5);
+}
+
+.codec-panel-tools {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--space-3);
+    margin-bottom: var(--space-4);
+}
+
+.chip-group + .chip-group {
+    margin-top: var(--space-4);
+}
+
+.chip-group-title {
+    margin-bottom: var(--space-2);
+    color: var(--text-dim);
+    font-size: var(--step-small);
+    font-weight: 400;
+}
+
+.chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--space-2);
+}
+
+/* A codec switch. On = filled, with a check mark; off = outlined and dim.
+   The state is carried by aria-pressed, not by colour alone. */
+.chip {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--space-2);
+    min-height: var(--target);
+    padding: var(--space-2) var(--space-3);
+    background: transparent;
+    border: 2px solid var(--line);
+    border-radius: var(--radius);
+    color: var(--text-dim);
+    font-family: var(--font-body);
+    font-size: var(--step-body);
+    line-height: 1;
+    cursor: pointer;
+    touch-action: manipulation;
+    user-select: none;
+}
+
+.chip::before {
+    content: '';
+    width: 0.7em;
+    height: 0.7em;
+    border: 2px solid currentColor;
+}
+
+.chip[aria-pressed='true'] {
+    background: var(--panel-raised);
+    border-color: var(--cyan);
+    color: var(--text);
+}
+
+.chip[aria-pressed='true']::before {
+    background: var(--lime);
+    border-color: var(--lime);
+}
+
+.chip:active {
+    transform: translateY(2px);
+}
+
+/* 8. Source panel ---------------------------------------------------------- */
+
+.dump-details {
+    margin-top: var(--space-4);
+}
+
+.dump-details summary {
+    display: flex;
+    align-items: center;
+    min-height: var(--target);
+    color: var(--cyan);
+    cursor: pointer;
+    touch-action: manipulation;
+}
+
+/* 9. High-score board ------------------------------------------------------ */
+
+.summary {
+    font-size: var(--step-large);
+    line-height: 1.1;
+}
+
+.progress-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--space-3);
+    margin: var(--space-3) 0 var(--space-4);
+    color: var(--text-dim);
+}
+
+.progress-row progress {
+    flex: 1 1 10rem;
+    height: 1rem;
+    appearance: none;
+    background: var(--ink);
+    border: 2px solid var(--line);
+    border-radius: 0;
+    overflow: hidden;
+}
+
+.progress-row progress::-webkit-progress-bar {
+    background: var(--ink);
+}
+
+.progress-row progress::-webkit-progress-value {
+    background: var(--magenta);
+}
+
+.progress-row progress::-moz-progress-bar {
+    background: var(--magenta);
+}
+
+.empty-note {
+    color: var(--yellow);
+}
+
+.board {
+    display: grid;
+    gap: var(--space-3);
+}
+
+/* One codec: rank | name, meter, note | bytes | buttons */
+.score {
+    display: grid;
+    grid-template-columns: 3rem minmax(0, 1fr) auto auto;
+    align-items: center;
+    gap: var(--space-2) var(--space-4);
+    padding: var(--space-3) var(--space-4);
+    background: var(--panel-raised);
+    border: 2px solid var(--line);
+    border-radius: var(--radius);
+}
+
+.score[data-best='yes'] {
+    border-color: var(--lime);
+}
+
+.score[data-state='failed'],
+.score[data-state='stopped'] {
+    background: transparent;
+}
+
+.score-rank {
+    font-family: var(--font-display);
+    font-size: 1.125rem;
+    color: var(--magenta);
+    text-align: center;
+}
+
+.score[data-best='yes'] .score-rank {
+    color: var(--lime);
+}
+
+.score-name {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: var(--space-3);
+    font-size: var(--step-large);
+    font-weight: 400;
+    line-height: 1;
+}
+
+.score-badge {
+    padding: 0 var(--space-2);
+    background: var(--lime);
+    color: var(--ink);
+    font-size: var(--step-small);
+}
+
+/* Share of the original size, drawn as a row of blocks like an energy bar.
+   Shorter is better. */
+.score-meter {
+    height: 0.75rem;
+    margin: var(--space-2) 0;
+    background: var(--ink);
+}
+
+.score-meter span {
+    display: block;
+    height: 100%;
+    background: repeating-linear-gradient(90deg, var(--cyan) 0 6px, transparent 6px 8px);
+    transition: width 0.3s ease-out;
+}
+
+.score[data-best='yes'] .score-meter span {
+    background: repeating-linear-gradient(90deg, var(--lime) 0 6px, transparent 6px 8px);
+}
+
+.score-note:empty,
+.score-actions:empty {
+    display: none;
+}
+
+/* Rows that have nothing to show yet stay one line tall. */
+.score[data-state='queued'] .score-meter {
+    display: none;
+}
+
+.score-note {
+    color: var(--text-dim);
+    font-size: var(--step-small);
+    overflow-wrap: anywhere;
+}
+
+.score-note.tone-bad {
+    color: var(--red);
+}
+
+.score-size {
+    text-align: right;
+    white-space: nowrap;
+    user-select: text;
+}
+
+.score-bytes {
+    font-size: var(--step-figure);
+    line-height: 1;
+    color: var(--yellow);
+}
+
+.score-unit {
+    color: var(--text-dim);
+    font-size: var(--step-small);
+}
+
+.score-size-pending {
+    color: var(--text-dim);
+}
+
+.score[data-state='running'] .score-size-pending {
+    color: var(--cyan);
+    animation: blink 1s steps(2, jump-none) infinite;
+}
+
+@keyframes blink {
+    50% {
+        opacity: 0.35;
+    }
+}
+
+.score-actions {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    gap: var(--space-2);
+}
+
+.score-details {
+    grid-column: 1 / -1;
+    /* Do not let the details widen the columns of the row above them. */
+    width: 0;
+    min-width: 100%;
+    padding-top: var(--space-3);
+    border-top: 2px solid var(--line);
+}
+
+/* 10. Status line and drop overlay ---------------------------------------- */
+
+.status {
+    position: fixed;
+    right: max(var(--space-4), env(safe-area-inset-right));
+    bottom: max(var(--space-4), env(safe-area-inset-bottom));
+    left: max(var(--space-4), env(safe-area-inset-left));
+    z-index: 10;
+    display: flex;
+    align-items: center;
+    gap: var(--space-3);
+    width: min(40rem, calc(100% - 2 * var(--space-4)));
+    margin: 0 auto;
+    padding: var(--space-2) var(--space-2) var(--space-2) var(--space-4);
+    background: var(--ink);
+    border: 2px solid var(--cyan);
+    border-radius: var(--radius);
+    box-shadow: 4px 4px 0 rgba(0, 0, 0, 0.6);
+}
+
+.status p {
+    flex: 1;
+    overflow-wrap: anywhere;
+}
+
+.status[data-type='success'] {
+    border-color: var(--lime);
+}
+
+.status[data-type='warning'] {
+    border-color: var(--yellow);
+}
+
+.status[data-type='error'] {
+    border-color: var(--red);
+}
+
+.status[data-type='error'] p {
+    color: var(--red);
+}
+
+.status-close {
+    min-width: var(--target);
+    min-height: var(--target);
+    padding: 0 var(--space-3);
+    background: transparent;
+    border: 0;
+    color: var(--text-dim);
+    font-family: var(--font-body);
+    font-size: var(--step-small);
+    cursor: pointer;
+    touch-action: manipulation;
+}
+
+.drop-overlay {
+    position: fixed;
+    inset: 0;
+    z-index: 20;
+    display: grid;
+    place-items: center;
+    padding: var(--space-5);
+    background: rgba(10, 13, 31, 0.92);
+    border: 6px dashed var(--lime);
+    /* The overlay must not swallow the drag events of the page under it. */
+    pointer-events: none;
+}
+
+.drop-overlay p {
+    font-family: var(--font-display);
+    font-size: clamp(1rem, 4vw, 1.5rem);
+    line-height: 1.6;
+    color: var(--lime);
+    text-align: center;
+}
+
+.noscript {
+    padding: var(--space-4);
+    color: var(--yellow);
+    text-align: center;
+}
+
+/* 11. Small screens -------------------------------------------------------- */
+
+@media (max-width: 640px) {
+    .panel {
+        padding: var(--space-4);
+    }
+
+    .codec-panel {
+        padding: 0;
+    }
+
+    .codec-panel summary {
+        padding: var(--space-3) var(--space-4);
+    }
+
+    .codec-panel-body {
+        padding: 0 var(--space-4) var(--space-4);
+    }
+
+    /* Rank, name and bytes on the first line, full-width buttons under it. */
+    .score {
+        grid-template-columns: 2.25rem minmax(0, 1fr) auto;
+        gap: var(--space-2) var(--space-3);
+        padding: var(--space-3);
+    }
+
+    .score-bytes {
+        font-size: var(--step-large);
+    }
+
+    .score-unit {
+        display: block;
+    }
+
+    .score-actions {
+        grid-column: 1 / -1;
+        justify-content: stretch;
+    }
+
+    .score-actions .button {
+        flex: 1 1 8rem;
+    }
+
+    .facts {
+        grid-template-columns: 1fr;
+        gap: 0;
+    }
+
+    .facts dd {
+        margin-bottom: var(--space-2);
+    }
+
+    .progress-row .button {
+        flex: 1 1 100%;
+    }
+}
+
+/* 12. Reduced motion ------------------------------------------------------- */
+
+@media (prefers-reduced-motion: reduce) {
+    *,
+    *::before,
+    *::after {
+        animation: none !important;
+        transition: none !important;
+    }
+}

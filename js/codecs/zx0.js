@@ -6,11 +6,15 @@
  * Features backwards compression mode and other optimizations
  */
 
+import { optimizeZX } from "./zxOptimal.js";
+
 export class ZX0Codec {
     constructor() {
         this.MAX_OFFSET_ZX0 = 32640;
         this.MAX_OFFSET_ZX7 = 2176;
         this.INITIAL_OFFSET = 1;
+        // Largest output the decoder will produce before giving up on a stream.
+        this.MAX_OUTPUT = 4 * 1024 * 1024;
     }
 
     async compress(data, options = {}) {
@@ -47,8 +51,15 @@ export class ZX0Codec {
         let backtrack = false, lastByte = 0;
 
         const readByte = () => {
+            // Without this check a truncated stream reads zeros forever.
+            if (index >= input.length) throw new Error('Truncated ZX0 stream');
             lastByte = input[index++] & 0xff;
             return lastByte;
+        };
+        const copyFromOutput = (offset, length) => {
+            if (offset < 1 || offset > output.length) throw new Error('Invalid ZX0 offset');
+            if (output.length + length > this.MAX_OUTPUT) throw new Error('ZX0 output exceeds the size limit');
+            for (let i = 0; i < length; i++) output.push(output[output.length - offset]);
         };
         const readBit = () => {
             if (backtrack) {
@@ -82,10 +93,7 @@ export class ZX0Codec {
                     break;
                 }
                 case 'COPY_FROM_LAST_OFFSET': {
-                    const length = readInterlacedEliasGamma(false);
-                    for (let i = 0; i < length; i++) {
-                        output.push(output[output.length - lastOffset]);
-                    }
+                    copyFromOutput(lastOffset, readInterlacedEliasGamma(false));
                     state = readBit() === 0 ? 'COPY_LITERALS' : 'COPY_FROM_NEW_OFFSET';
                     break;
                 }
@@ -98,10 +106,7 @@ export class ZX0Codec {
                     const lsb = readByte() >> 1;
                     lastOffset = backwards ? msb * 128 + lsb - 127 : msb * 128 - lsb;
                     backtrack = true;
-                    const length = readInterlacedEliasGamma(false) + 1;
-                    for (let i = 0; i < length; i++) {
-                        output.push(output[output.length - lastOffset]);
-                    }
+                    copyFromOutput(lastOffset, readInterlacedEliasGamma(false) + 1);
                     state = readBit() === 0 ? 'COPY_LITERALS' : 'COPY_FROM_NEW_OFFSET';
                     break;
                 }
@@ -114,84 +119,13 @@ export class ZX0Codec {
     }
 
     optimize(input, skip, offsetLimit) {
-        const arraySize = Math.min(Math.max(input.length - 1, this.INITIAL_OFFSET), offsetLimit) + 1;
-        const lastLiteral = new Array(arraySize).fill(null);
-        const lastMatch = new Array(arraySize).fill(null);
-        const optimal = new Array(input.length).fill(null);
-        const matchLength = new Array(arraySize).fill(0);
-        const bestLength = new Array(input.length).fill(0);
-
-        if (bestLength.length > 2) bestLength[2] = 2;
-        lastMatch[this.INITIAL_OFFSET] = this.createBlock(-1, skip - 1, this.INITIAL_OFFSET, null);
-
-        for (let index = skip; index < input.length; index++) {
-            const maxOffset = Math.min(Math.max(index, this.INITIAL_OFFSET), offsetLimit);
-            optimal[index] = this.processOptimalBlock(1, maxOffset, index, skip, input,
-                lastLiteral, lastMatch, matchLength, bestLength, optimal);
+        // New-offset token: 8 bits (flag + offset LSB) plus the Elias-gamma MSB.
+        const limit = Math.min(Math.max(input.length - 1, this.INITIAL_OFFSET), offsetLimit);
+        const newOffsetBits = new Int32Array(limit + 1);
+        for (let offset = 1; offset <= limit; offset++) {
+            newOffsetBits[offset] = 8 + this.eliasGammaBits(Math.floor((offset - 1) / 128) + 1);
         }
-        return optimal[input.length - 1];
-    }
-
-    processOptimalBlock(initialOffset, finalOffset, index, skip, input, lastLiteral, lastMatch, matchLength, bestLength, optimal) {
-        let bestLengthSize = 2;
-        let optimalBlock = null;
-
-        for (let offset = initialOffset; offset <= finalOffset; offset++) {
-            if (index !== skip && index >= offset && input[index] === input[index - offset]) {
-                if (lastLiteral[offset] !== null) {
-                    const length = index - lastLiteral[offset].index;
-                    const bits = lastLiteral[offset].bits + 1 + this.eliasGammaBits(length);
-                    lastMatch[offset] = this.createBlock(bits, index, offset, lastLiteral[offset]);
-                    if (optimalBlock === null || optimalBlock.bits > bits) {
-                        optimalBlock = lastMatch[offset];
-                    }
-                }
-
-                if (++matchLength[offset] > 1) {
-                    if (bestLengthSize < matchLength[offset]) {
-                        let bits = optimal[index - bestLength[bestLengthSize]].bits +
-                            this.eliasGammaBits(bestLength[bestLengthSize] - 1);
-                        do {
-                            bestLengthSize++;
-                            const bits2 = optimal[index - bestLengthSize].bits +
-                                this.eliasGammaBits(bestLengthSize - 1);
-                            if (bits2 <= bits) {
-                                bestLength[bestLengthSize] = bestLengthSize;
-                                bits = bits2;
-                            } else {
-                                bestLength[bestLengthSize] = bestLength[bestLengthSize - 1];
-                            }
-                        } while (bestLengthSize < matchLength[offset]);
-                    }
-
-                    const length = bestLength[matchLength[offset]];
-                    if (optimal[index - length]) {
-                        const bits = optimal[index - length].bits + 8 +
-                            this.eliasGammaBits(Math.floor((offset - 1) / 128) + 1) +
-                            this.eliasGammaBits(length - 1);
-
-                        if (lastMatch[offset] === null || lastMatch[offset].index !== index ||
-                            lastMatch[offset].bits > bits) {
-                            lastMatch[offset] = this.createBlock(bits, index, offset, optimal[index - length]);
-                            if (optimalBlock === null || optimalBlock.bits > bits) {
-                                optimalBlock = lastMatch[offset];
-                            }
-                        }
-                    }
-                }
-            } else {
-                matchLength[offset] = 0;
-                if (lastMatch[offset] !== null) {
-                    const length = index - lastMatch[offset].index;
-                    const bits = lastMatch[offset].bits + 1 + this.eliasGammaBits(length) + length * 8;
-                    lastLiteral[offset] = this.createBlock(bits, index, 0, lastMatch[offset]);
-                    if (optimalBlock === null || optimalBlock.bits > bits) {
-                        optimalBlock = lastLiteral[offset];
-                    }
-                }
-            }
-        }
-        return optimalBlock;
+        return optimizeZX(input, skip, offsetLimit, newOffsetBits);
     }
 
     compressOptimal(optimal, input, skip, backwardsMode, invertMode) {

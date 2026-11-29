@@ -43,8 +43,9 @@ function encodeWith(d, t) { return encodeTokens(d, d.length ? chainToTokens(opti
 
 export function fitGroupAMYZ(datas) {
     datas = datas.map(asU8); let best = null;
+    const cache = new Map(); // parses shared between the start tables
     for (const s of STARTS) {
-        const r = fitGroup(datas, 8, tab(s));
+        const r = fitGroup(datas, 8, tab(s), cache);
         if (best === null || r.size < best.size) best = r;
     }
     return { widths: best.widths, table: table15(best.widths), streams: best.streams, size: best.size };

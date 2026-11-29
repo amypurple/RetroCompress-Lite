@@ -6,6 +6,8 @@ export class BitBusterV12Codec {
   constructor(maxInput = 512 * 1024) {
     this.MAX_INPUT = maxInput;
     this.MAX_OFFSET = 0x07ff; // 2047
+    // Largest output the decoder accepts from a stream header.
+    this.MAX_OUTPUT = 4 * 1024 * 1024;
   }
 
   /* ========================= Encoder ========================= */
@@ -56,16 +58,80 @@ export class BitBusterV12Codec {
 
   _gammaSize(v) { let g = 1; while (v) { v--; g += 2; v >>= 1; } return g; }
 
+  /**
+   * Optimal parse (backward dynamic programming over exact bit costs).
+   *
+   * A match costs 1 + gamma(length - 2) + 8 bits for offsets 1..128 and
+   * 4 bits more for offsets up to 2047, so for a given length only two
+   * things matter: the longest match within 128 bytes and the longest match
+   * in the whole window. Every length from 2 up to those two is costed.
+   *
+   * The previous planner only costed the single longest length of each
+   * offset, so this one is never larger and often a little smaller, and it
+   * no longer scans all 2047 offsets byte by byte.
+   */
   _optimalPlan(input) {
-    const n = input.length; const bestLen = new Uint32Array(n); const bestOff = new Uint32Array(n); const cost = new Int32Array(n + 1); cost[n] = 0;
+    const n = input.length;
+    const MAX_MATCH = 65535;
+    const NEAR = 128;
+    const bestLen = new Uint32Array(n);
+    const bestOff = new Uint32Array(n);
+    const cost = new Int32Array(n + 1);
+
+    // previous[i] = closest earlier position starting with the same two bytes
+    const previous = new Int32Array(n).fill(-1);
+    const heads = new Int32Array(65536).fill(-1);
+    for (let i = 0; i + 1 < n; i++) {
+      const key = (input[i] << 8) | input[i + 1];
+      previous[i] = heads[key];
+      heads[key] = i;
+    }
+
+    // matchBits[l] = 1 + gamma(l - 2) for a near offset, without the 8 offset bits
+    const gammaLimit = Math.min(n, MAX_MATCH) + 1;
+    const matchBits = new Uint8Array(gammaLimit + 1);
+    for (let l = 2; l <= gammaLimit; l++) matchBits[l] = 1 + this._gammaSize(l - 2);
+
     for (let i = n - 1; i >= 0; i--) {
-      let best = cost[i + 1] + 9, bl = 0, bo = 0;
-      const maxOff = Math.min(this.MAX_OFFSET, i);
-      for (let off = 1; off <= maxOff; off++) {
-        let l = 0; while (i + l < n && input[i + l] === input[i - off + l]) { l++; if (l >= 65535) break; }
-        if (l > 1) { const bits = 1 + this._gammaSize(l - 2) + ((off <= 128) ? 8 : 12); const c = cost[Math.min(n, i + l)] + bits; if (c < best) { best = c; bl = l; bo = off; } }
+      let best = cost[i + 1] + 9;
+      let bl = 0;
+      let bo = 0;
+
+      const maxLen = Math.min(MAX_MATCH, n - i);
+      let longest = 1;
+      let nearLen = 1;
+      let nearOff = 0;
+      let farOff = 0;
+      if (maxLen >= 2) {
+        for (let p = previous[i]; p !== -1 && longest < maxLen; p = previous[p]) {
+          const off = i - p;
+          if (off > this.MAX_OFFSET) break;
+          if (longest >= 2 && input[p + longest] !== input[i + longest]) continue;
+          let l = 2;
+          while (l < maxLen && input[p + l] === input[i + l]) l++;
+          if (l > longest) {
+            longest = l;
+            farOff = off;
+            if (off <= NEAR) {
+              nearLen = l;
+              nearOff = off;
+            }
+          }
+        }
       }
-      cost[i] = best; bestLen[i] = bl; bestOff[i] = bo;
+
+      for (let l = 2; l <= nearLen; l++) {
+        const c = cost[i + l] + matchBits[l] + 8;
+        if (c < best) { best = c; bl = l; bo = nearOff; }
+      }
+      for (let l = nearLen + 1; l <= longest; l++) {
+        const c = cost[i + l] + matchBits[l] + 12;
+        if (c < best) { best = c; bl = l; bo = farOff; }
+      }
+
+      cost[i] = best;
+      bestLen[i] = bl;
+      bestOff[i] = bo;
     }
     return { bestLen, bestOff };
   }
@@ -89,6 +155,7 @@ export class BitBusterV12Codec {
     if (!(bytes instanceof Uint8Array)) bytes = new Uint8Array(bytes);
     if (bytes.length < 4) throw new Error('Truncated header');
     const outLen = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint32(0, true);
+    if (outLen > this.MAX_OUTPUT) throw new Error(`Declared size too large (${outLen} bytes)`);
 
     const out = new Uint8Array(outLen);
     let pos = 4;             // single cursor

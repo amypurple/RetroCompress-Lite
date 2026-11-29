@@ -23,16 +23,13 @@ export class DAN2Codec {
     this.MAX_OFFSET2 = this.MAX_OFFSET1 + (1 << this.BIT_OFFSET2);
     this.MAX_OFFSET3 = this.MAX_OFFSET2 + (1 << this.BIT_OFFSET3);
 
-    this.data_src = new Uint8Array(this.MAX);
-    this.data_dest = new Uint8Array(this.MAX * 2);
+    // Buffers are sized per call, so loading the codec costs nothing.
+    this.data_src = null;
+    this.data_dest = null;
     this.index_src = 0;
     this.index_dest = 0;
     this.bit_mask = 0;
     this.bit_index = 0;
-    this.match_heads = new Int32Array(65536);
-    this.match_prev = new Int32Array(this.MAX);
-    this.optimals = new Array(this.MAX);
-    for (let i = 0; i < this.MAX; i += 1) this.optimals[i] = { bits: 0, offset: 0, len: 0 };
 
     this._setMaxOffsetBits(this.BIT_OFFSET4_MIN + 1);
   }
@@ -194,110 +191,161 @@ export class DAN2Codec {
     return bits + 1 + (offset > this.MAX_OFFSET3 ? this.BIT_OFFSET4 : 1 + (offset > this.MAX_OFFSET2 ? this.BIT_OFFSET3 : 1 + (offset > this.MAX_OFFSET1 ? this.BIT_OFFSET2 : this.BIT_OFFSET1)));
   }
 
-  _resetMatches() {
-    this.match_heads.fill(-1);
-  }
+  /**
+   * Optimal parse for the current BIT_OFFSET4.
+   *
+   * Same decisions as the DAN2 C parser. Candidates are visited nearest
+   * first and only lengths longer than the best so far are costed, exactly as
+   * before; what changed is that a candidate which cannot beat the best
+   * length is rejected with one or two byte compares instead of re-walking
+   * the whole match. Long runs used to cost O(n * window * length).
+   */
+  _parse(input) {
+    const n = input.length;
+    const bits = new Int32Array(n);
+    const offsets = new Int32Array(n);
+    const lens = new Int32Array(n);
+    const heads = new Int32Array(65536).fill(-1);
+    const prev = new Int32Array(n);
+    const MAX_OFFSET3 = this.MAX_OFFSET3;
+    const MAX_OFFSET4 = this.MAX_OFFSET4;
+    const MAX_LEN = this.MAX_LEN;
 
-  _cleanupOptimals() {
-    let i = this.index_src - 1;
-    while (i > 1) {
-      const len = this.optimals[i].len;
-      for (let j = i - 1; j > i - len; j -= 1) {
-        this.optimals[j].offset = 0;
-        this.optimals[j].len = 0;
-      }
-      i -= len;
-    }
-  }
+    const gamma = new Uint8Array(Math.min(n, MAX_LEN) + 2);
+    for (let value = 1; value < gamma.length; value += 1) gamma[value] = this._eliasGammaBits(value);
 
-  _writeLZStream() {
-    this._resetWriter();
-    for (let bits = this.BIT_OFFSET4_MIN; bits < this.BIT_OFFSET4; bits += 1) this._writeBit(1);
-    this._writeBit(0);
-    this._writeByte(this.data_src[0]);
+    bits[0] = 8;
+    lens[0] = 1;
 
-    for (let i = 1; i < this.index_src; i += 1) {
-      const opt = this.optimals[i];
-      if (!opt || opt.len <= 0) continue;
-      const start = i - opt.len + 1;
-      if (opt.offset === 0) this._writeLiteral(this.data_src[start]);
-      else this._writeDoublet(opt.len, opt.offset);
-    }
+    for (let i = 1; i < n; i += 1) {
+      let best = bits[i - 1] + 1 + 8;
+      let bestOffset = 0;
+      let bestLength = 1;
 
-    this._writeEnd();
-    return new Uint8Array(this.data_dest.slice(0, this.index_dest));
-  }
-
-  async compress(inputData, options = {}) {
-    if (!(inputData instanceof Uint8Array)) inputData = new Uint8Array(inputData);
-    if (inputData.length === 0) return new Uint8Array(0);
-    if (inputData.length > this.MAX) throw new Error(`DAN2 encode error: input exceeds ${this.MAX} bytes`);
-
-    this._setMaxOffsetBits(options.maxOffsetBits ?? this.BIT_OFFSET4_MIN + 1);
-    this.data_src.fill(0);
-    this.data_src.set(inputData);
-    this.index_src = inputData.length;
-
-    this._resetMatches();
-    for (let i = 0; i < this.index_src; i += 1) {
-      this.optimals[i].bits = 0x7fffffff;
-      this.optimals[i].offset = 0;
-      this.optimals[i].len = 0;
-    }
-
-    this.optimals[0].bits = 8;
-    this.optimals[0].offset = 0;
-    this.optimals[0].len = 1;
-
-    for (let i = 1; i < this.index_src; i += 1) {
-      this.optimals[i].bits = this.optimals[i - 1].bits + 1 + 8;
-      this.optimals[i].offset = 0;
-      this.optimals[i].len = 1;
-
-      let limit1 = this.MAX_OFFSET2;
-      if (limit1 > i) limit1 = i;
+      const limit1 = Math.min(this.MAX_OFFSET2, i);
       for (let k = 1; k <= limit1; k += 1) {
-        if (this.data_src[i] === this.data_src[i - k]) {
-          const cost = this.optimals[i - 1].bits + this._countBits(k, 1);
-          if (cost < this.optimals[i].bits) {
-            this.optimals[i].bits = cost;
-            this.optimals[i].len = 1;
-            this.optimals[i].offset = k;
+        if (input[i] === input[i - k]) {
+          const cost = bits[i - 1] + this._countBits(k, 1);
+          if (cost < best) {
+            best = cost;
+            bestOffset = k;
           }
           break;
         }
       }
 
-      const key = ((this.data_src[i - 1] << 8) | this.data_src[i]) & 0xFFFF;
-      let bestLen = 1;
-      let pos = this.match_heads[key];
-      while (pos !== -1 && bestLen < this.MAX_LEN) {
+      const key = (input[i - 1] << 8) | input[i];
+      let longest = 1;
+      for (let pos = heads[key]; pos !== -1 && longest < MAX_LEN; pos = prev[pos]) {
         const offset = i - pos;
-        if (offset > this.MAX_OFFSET4) break;
+        if (offset > MAX_OFFSET4) break;
+        // A match ending at i with this offset is at most pos + 1 bytes long.
+        if (pos + 1 <= longest) continue;
 
-        let len;
-        for (len = 2; len <= this.MAX_LEN; len += 1) {
-          if (len > bestLen && !(len === 2 && offset > this.MAX_OFFSET3)) {
-            bestLen = len;
-            const cost = this.optimals[i - len].bits + this._countBits(offset, len);
-            if (this.optimals[i].bits > cost) {
-              this.optimals[i].bits = cost;
-              this.optimals[i].offset = offset;
-              this.optimals[i].len = len;
-            }
-          }
-          if (i < offset + len || this.data_src[i - len] !== this.data_src[i - len - offset]) break;
+        if (longest >= 2) {
+          if (input[i - longest] !== input[pos - longest]) continue;
+          let same = 2;
+          while (same < longest && input[i - same] === input[pos - same]) same += 1;
+          if (same < longest) continue;
         }
 
-        pos = this.match_prev[pos];
+        let matched = longest < 2 ? 2 : longest + 1;
+        while (matched < MAX_LEN && pos >= matched && input[i - matched] === input[pos - matched]) matched += 1;
+
+        const far = offset > MAX_OFFSET3;
+        const farBits = this.BIT_OFFSET4;
+        const nearBits = far ? 0 : this._countBits(offset, 3) - 1 - gamma[3];
+        for (let len = longest + 1; len <= matched; len += 1) {
+          if (len === 2) {
+            if (far) continue; // two-byte matches cannot use a far offset
+            longest = 2;
+            const cost = bits[i - 2] + this._countBits(offset, 2);
+            if (best > cost) {
+              best = cost;
+              bestOffset = offset;
+              bestLength = 2;
+            }
+            continue;
+          }
+          longest = len;
+          const cost = bits[i - len] + 1 + gamma[len] + (far ? 1 + farBits : nearBits);
+          if (best > cost) {
+            best = cost;
+            bestOffset = offset;
+            bestLength = len;
+          }
+        }
       }
 
-      this.match_prev[i] = this.match_heads[key];
-      this.match_heads[key] = i;
+      prev[i] = heads[key];
+      heads[key] = i;
+      bits[i] = best;
+      offsets[i] = bestOffset;
+      lens[i] = bestLength;
     }
 
-    this._cleanupOptimals();
-    return this._writeLZStream();
+    return { offsets, lens };
+  }
+
+  _writeLZStream(input, offsets, lens) {
+    const n = input.length;
+    // Keep only the tokens that are on the chosen path.
+    const tokenAt = new Uint8Array(n);
+    for (let i = n - 1; i >= 1;) {
+      tokenAt[i] = 1;
+      i -= lens[i];
+    }
+
+    this.data_dest = new Uint8Array(n + (n >> 3) + 64);
+    this._resetWriter();
+    for (let bits = this.BIT_OFFSET4_MIN; bits < this.BIT_OFFSET4; bits += 1) this._writeBit(1);
+    this._writeBit(0);
+    this._writeByte(input[0]);
+
+    for (let i = 1; i < n; i += 1) {
+      if (tokenAt[i] === 0) continue;
+      if (offsets[i] === 0) this._writeLiteral(input[i]);
+      else this._writeDoublet(lens[i], offsets[i]);
+    }
+
+    this._writeEnd();
+    const result = this.data_dest.slice(0, this.index_dest);
+    this.data_dest = null;
+    return result;
+  }
+
+  _compressWith(input, maxOffsetBits) {
+    this._setMaxOffsetBits(maxOffsetBits);
+    const { offsets, lens } = this._parse(input);
+    return this._writeLZStream(input, offsets, lens);
+  }
+
+  /**
+   * options.maxOffsetBits (10..16) forces one high-offset width.
+   * Without it, the classic 11-bit stream is produced and every other width
+   * the format allows is tried too; a different width is used only when it
+   * is strictly smaller. The width is part of the DAN2 header, so any DAN2
+   * decoder reads the result.
+   */
+  async compress(inputData, options = {}) {
+    if (!(inputData instanceof Uint8Array)) inputData = new Uint8Array(inputData);
+    if (inputData.length === 0) return new Uint8Array(0);
+    if (inputData.length > this.MAX) throw new Error(`DAN2 encode error: input exceeds ${this.MAX} bytes`);
+
+    const classicBits = this.BIT_OFFSET4_MIN + 1;
+    if (options.maxOffsetBits !== undefined && options.maxOffsetBits !== null) {
+      return this._compressWith(inputData, options.maxOffsetBits);
+    }
+
+    let best = this._compressWith(inputData, classicBits);
+    for (let bits = this.BIT_OFFSET4_MIN; bits <= this.BIT_OFFSET4_MAX; bits += 1) {
+      if (bits === classicBits) continue;
+      // A wider window only helps once the data is longer than the narrower one.
+      if (bits > classicBits && inputData.length <= this.MAX_OFFSET3 + (1 << (bits - 1))) break;
+      const candidate = this._compressWith(inputData, bits);
+      if (candidate.length < best.length) best = candidate;
+    }
+    return best;
   }
 
   async decompress(compressed) {
@@ -305,8 +353,8 @@ export class DAN2Codec {
     if (compressed.length === 0) return new Uint8Array(0);
     if (compressed.length > this.MAX) throw new Error(`DAN2 decode error: input exceeds ${this.MAX} bytes`);
 
-    this.data_src.fill(0);
-    this.data_src.set(compressed);
+    this.data_src = compressed;
+    this.data_dest = new Uint8Array(this.MAX * 2);
     this.index_src = 0;
     this.index_dest = 0;
     this.sourceLength = compressed.length;
@@ -337,6 +385,9 @@ export class DAN2Codec {
       for (let i = 0; i < length; i += 1) this._writeByte(this.data_dest[from + i]);
     }
 
-    return new Uint8Array(this.data_dest.slice(0, this.index_dest));
+    const result = this.data_dest.slice(0, this.index_dest);
+    this.data_src = null;
+    this.data_dest = null;
+    return result;
   }
 }

@@ -1,26 +1,67 @@
 /**
  * Main Application Logic for RetroCompress Lite
- * Handles UI interactions, file processing, and workflow management
+ * Handles file processing, the codec jobs and the results board.
+ *
+ * Everything shown on the page is built with DOM nodes and textContent
+ * (see el() in utils.js); nothing from a file ever goes through innerHTML.
  */
 
-import { detectCompressionFormat, getFileExtension, getEnabledCodecsInOrder, getEnabledCodecCount } from './codecConfig.js';
+import {
+    CODEC_CONFIG,
+    detectCompressionFormat,
+    getFileExtension,
+    getEnabledCodecsInOrder,
+    isCodecEnabled
+} from './codecConfig.js';
+import { JobCancelled, JobTimeout } from './workerPool.js';
 import * as Utils from './utils.js';
 
-export class RetroCompressApp {
-    constructor(codecs, codecConfig) {
-        this.codecs = codecs;
-        this.codecConfig = codecConfig;
-        this.originalData = null;
-        this.decompressedData = null;
-        this.originalFileName = '';
-        this.compressionFormat = null;
-        this.allCompressionResults = [];
-        this.isProcessing = false;
-        this.statusHideTimer = null;
-        this.statusAutoHideDelay = 5000;
+const { el } = Utils;
 
-        console.log('RetroCompress App initialized with', Object.keys(codecs).length, 'codecs');
+const STATUS_HIDE_DELAY = 5000;
+
+const STATE_LABELS = {
+    queued: 'Waiting',
+    running: 'Packing',
+    failed: 'Failed',
+    stopped: 'Stopped'
+};
+
+export class RetroCompressApp {
+    /**
+     * @param {import('./workerPool.js').CodecPool} pool
+     * @param {Object} elements - DOM nodes the app writes to
+     */
+    constructor(pool, elements) {
+        this.pool = pool;
+        this.elements = elements;
+        this.settings = CODEC_CONFIG.settings;
+
+        this.session = 0;           // increases with every new file; stale jobs are ignored
+        this.file = null;           // { name, baseName, bytes, format }
+        this.source = null;         // bytes handed to the codecs (the file, or its unpacked content)
+        this.unpacked = null;       // { codecId, data, time } when the file was unpacked
+        this.entries = new Map();   // codecId -> result entry
+        this.rows = new Map();      // codecId -> <li>
+        this.openDetails = new Set();
+        this.sortBy = 'size';
+        this.statusTimer = null;
+
+        elements.sortSelect.addEventListener('change', () => {
+            this.sortBy = elements.sortSelect.value;
+            this.renderBoard();
+        });
+        elements.cancelButton.addEventListener('click', () => this.cancelRun());
+        elements.bestButton.addEventListener('click', () => {
+            const best = this.bestEntry();
+            if (best) this.downloadResult(best);
+        });
+        elements.statusClose.addEventListener('click', () => this.hideStatus());
     }
+
+    /* ------------------------------------------------------------------ */
+    /* Loading a file                                                     */
+    /* ------------------------------------------------------------------ */
 
     /**
      * Handle file upload/drop
@@ -29,482 +70,540 @@ export class RetroCompressApp {
     async handleFile(file) {
         if (!file) return;
 
-        this.originalFileName = file.name.split('.')[0] || 'file';
-        document.getElementById('fileName').textContent = file.name;
-
-        // Reset sections and prepare placeholders
-        this.resetWorkflow();
-        this.totalCodecCount = getEnabledCodecCount();
-        this.updateCompressionResultsUI();
-        this.showStatus('Loading file…', 'info');
-        await this.yieldToUI();
-
-        const reader = new FileReader();
-        reader.onload = async (e) => {
-            this.originalData = new Uint8Array(e.target.result);
-            this.compressionFormat = detectCompressionFormat(file.name);
-
-            this.showStatus(`Analyzing ${file.name} (${Utils.formatFileSize(this.originalData.length)})`, 'info');
-            await this.yieldToUI();
-
-            await this.processFile(file.name, this.originalData, this.compressionFormat);
-        };
-
-        reader.onerror = () => {
-            this.showStatus('Error reading file', 'error');
-        };
-
-        reader.readAsArrayBuffer(file);
-    }
-
-    /**
-     * Process the loaded file
-     * @param {string} fileName - Name of the file
-     * @param {Uint8Array} data - File data
-     * @param {string|null} format - Detected compression format
-     */
-    async processFile(fileName, data, format) {
-        // Show file analysis
-        this.displayFileAnalysis(fileName, data, format);
-
-        if (format) {
-            // Try to decompress first
-            await this.attemptDecompression(data, format);
-
-            if (this.decompressedData) {
-                // Compress the decompressed data in all formats
-                await this.runAllCompressions(this.decompressedData);
-            } else {
-                this.showStatus('Decompression failed - treating as raw data', 'warning');
-                await this.runAllCompressions(data);
-            }
-        } else {
-            // Raw file - just compress in all formats
-            await this.runAllCompressions(data);
+        const limit = this.settings.maxFileSize;
+        if (file.size === 0) {
+            this.showStatus(`${file.name} is empty. Choose a file with some data in it.`, 'error');
+            return;
         }
-
-        this.displaySortedResults();
-    }
-
-    /**
-     * Display file analysis information
-     * @param {string} fileName - Name of the file
-     * @param {Uint8Array} data - File data
-     * @param {string|null} format - Detected format
-     */
-    displayFileAnalysis(fileName, data, format) {
-        const analysisSection = document.getElementById('fileAnalysisSection');
-        const content = document.getElementById('fileAnalysisContent');
-
-        const crc32 = '0x' + Utils.calculateCrc32(data).toString(16).toUpperCase().padStart(8, '0');
-
-        content.innerHTML = `
-            <div class="file-info-box">
-                <h3>FILE INFORMATION</h3>
-                <p>NAME: <span class="text-accent-yellow">${fileName}</span></p>
-                <p>SIZE: <span class="text-accent-yellow">${Utils.formatFileSize(data.length)}</span> (${data.length} bytes)</p>
-                <p>CRC-32: <span class="text-accent-yellow">${crc32}</span></p>
-                <p>TYPE: <span class="${format ? 'text-accent-orange' : 'text-accent-green'}">${format ? `COMPRESSED (${format.toUpperCase()})` : 'RAW DATA'}</span></p>
-            </div>
-            <div class="file-info-box">
-                <h3>DATA PREVIEW</h3>
-                <pre class="hex-preview">${Utils.arrayToHex(data, 128)}</pre>
-            </div>
-        `;
-
-        analysisSection.classList.remove('hidden');
-    }
-
-    /**
-     * Attempt to decompress the file
-     * @param {Uint8Array} data - Compressed data
-     * @param {string} format - Compression format
-     */
-    async attemptDecompression(data, format) {
-        const decompressionSection = document.getElementById('decompressionSection');
-        const content = document.getElementById('decompressionContent');
-
-        try {
-            this.showStatus(`Decompressing with ${format.toUpperCase()}…`, 'info');
-            await this.yieldToUI();
-            const codec = this.codecs[format];
-            if (!codec) {
-                throw new Error(`Codec ${format} not available`);
-            }
-
-            const { result, duration } = await Utils.timeOperation(
-                `${format.toUpperCase()} decompression`,
-                () => codec.decompress(data, {})
+        if (file.size > limit) {
+            this.showStatus(
+                `${file.name} is ${Utils.formatFileSize(file.size)}. The limit is ${Utils.formatFileSize(limit)}.`,
+                'error'
             );
-            this.decompressedData = result;
-            const decompressedCrc = '0x' + Utils.calculateCrc32(this.decompressedData).toString(16).toUpperCase().padStart(8, '0');
-
-            const ratio = ((data.length / this.decompressedData.length) * 100).toFixed(2);
-            const codecInfo = this.codecConfig.formats[format];
-
-            content.innerHTML = `
-                <div class="file-info-box">
-                    <h3>DECOMPRESSION SUCCESS</h3>
-                    <p>CODEC: <span class="text-accent-cyan">${codecInfo.name}</span></p>
-                    <p>AUTHOR: <span class="text-accent-emerald">${codecInfo.author}</span></p>
-                    <p>TIME: <span class="text-accent-green">${duration.toFixed(2)} ms</span></p>
-                    <p>ORIGINAL SIZE: <span class="text-accent-yellow">${Utils.formatFileSize(data.length)}</span></p>
-                    <p>DECOMPRESSED SIZE: <span class="text-accent-green">${Utils.formatFileSize(this.decompressedData.length)}</span></p>
-                    <p>COMPRESSION RATIO: <span class="text-accent-green">${ratio}%</span></p>
-                    <p>DECOMPRESSED CRC-32: <span class="text-accent-yellow">${decompressedCrc}</span></p>
-                    <div class="button-stack">
-                        <button class="action-button secondary" onclick="downloadDecompressed()"><span>DOWNLOAD DECOMPRESSED</span></button>
-                        <button class="action-button secondary" onclick="useDecompressedAsInput()"><span>USE AS NEW INPUT</span></button>
-                    </div>
-                </div>
-                <div class="file-info-box">
-                    <h3>DECOMPRESSED DATA PREVIEW</h3>
-                    <pre class="hex-preview">${Utils.arrayToHex(this.decompressedData, 128)}</pre>
-                </div>
-            `;
-
-            decompressionSection.classList.remove('hidden');
-            this.showStatus(`Decompression via ${codecInfo.name} succeeded`, 'success');
-
-        } catch (error) {
-            content.innerHTML = `
-                <div class="file-info-box">
-                    <h3>DECOMPRESSION FAILED</h3>
-                    <p class="text-error">ERROR: ${error.message}</p>
-                    <p>Treating file as raw data instead.</p>
-                </div>
-            `;
-            decompressionSection.classList.remove('hidden');
-            this.decompressedData = null;
-            this.showStatus(`Decompression failed (${format.toUpperCase()})`, 'error');
-        }
-    }
-
-    /**
-     * Run compression with all available codecs
-     * @param {Uint8Array} data - Data to compress
-     */
-    async runAllCompressions(data) {
-        const codecOrder = getEnabledCodecsInOrder();
-        const enabledCount = getEnabledCodecCount();
-
-        if (enabledCount === 0) {
-            this.showStatus('No codecs enabled for compression testing', 'error');
             return;
         }
 
-        this.totalCodecCount = enabledCount;
-        this.allCompressionResults = [];
-        this.updateCompressionResultsUI();
-        this.showStatus('Starting compression sweep…', 'info');
-        console.log(`Running compression with ${enabledCount} enabled codecs:`, codecOrder);
+        this.reset();
+        const session = this.session;
 
-        for (const codecName of codecOrder) {
-            if (!this.codecs[codecName]) {
-                console.warn(`Codec ${codecName} not available, skipping`);
-                continue;
+        let bytes;
+        try {
+            bytes = new Uint8Array(await file.arrayBuffer());
+        } catch (error) {
+            if (session === this.session) this.showStatus(`Could not read ${file.name}.`, 'error');
+            return;
+        }
+        if (session !== this.session) return;
+
+        this.file = {
+            name: file.name,
+            baseName: Utils.safeBaseName(file.name),
+            bytes,
+            format: detectCompressionFormat(file.name)
+        };
+        this.source = bytes;
+        this.elements.fileName.textContent = file.name;
+        this.renderSource();
+
+        if (this.file.format) {
+            await this.unpackFile(session);
+            if (session !== this.session) return;
+        }
+
+        this.startRun();
+    }
+
+    /** Unpack a file whose extension names one of the codecs. */
+    async unpackFile(session) {
+        const format = this.file.format;
+        const info = CODEC_CONFIG.formats[format];
+        this.showStatus(`Unpacking with ${info.name}`, 'info', { persist: true });
+
+        try {
+            const job = this.pool.run('unpack', format, this.file.bytes, { timeoutMs: this.settings.decodeTimeoutMs });
+            const result = await job.promise;
+            if (session !== this.session) return;
+            if (result.data.length === 0) throw new Error('The stream unpacks to nothing');
+            this.unpacked = { codecId: format, data: result.data, time: result.time };
+            this.source = result.data;
+            this.showStatus(`Unpacked with ${info.name}. Packing the original data again.`, 'success');
+        } catch (error) {
+            if (session !== this.session) return;
+            this.unpacked = { codecId: format, data: null, time: 0, error: error.message };
+            this.source = this.file.bytes;
+            this.showStatus(`Not a valid ${info.name} stream. Packing the file as it is.`, 'warning');
+        }
+        this.renderSource();
+    }
+
+    /** Forget the current file and stop its jobs. */
+    reset() {
+        this.session += 1;
+        this.pool.cancelAll();
+        this.file = null;
+        this.source = null;
+        this.unpacked = null;
+        this.entries.clear();
+        this.rows.clear();
+        this.openDetails.clear();
+        this.elements.board.replaceChildren();
+        this.elements.sourceSection.hidden = true;
+        this.elements.resultsSection.hidden = true;
+        this.elements.fileName.textContent = 'No file selected';
+        this.hideStatus();
+    }
+
+    /* ------------------------------------------------------------------ */
+    /* Running the codecs                                                 */
+    /* ------------------------------------------------------------------ */
+
+    /** Quick codecs first, so the board fills up right away. */
+    scheduleOrder(codecIds) {
+        const slow = this.settings.slowCodecs;
+        const quick = codecIds.filter((id) => !slow.includes(id));
+        const late = slow.filter((id) => codecIds.includes(id));
+        return quick.concat(late);
+    }
+
+    startRun() {
+        const codecIds = getEnabledCodecsInOrder();
+        if (codecIds.length === 0) {
+            this.renderBoard();
+            this.showStatus('No codec is switched on. Pick at least one under Codecs.', 'warning', { persist: true });
+            return;
+        }
+        for (const codecId of this.scheduleOrder(codecIds)) this.runCodec(codecId);
+        this.renderBoard();
+    }
+
+    runCodec(codecId) {
+        if (!this.source || this.entries.has(codecId)) return;
+
+        const session = this.session;
+        const entry = {
+            codecId,
+            state: 'queued',
+            jobId: 0,
+            compressed: null,
+            size: 0,
+            savedPercent: 0,
+            compressTime: 0,
+            decompressTime: 0,
+            error: ''
+        };
+        this.entries.set(codecId, entry);
+
+        const job = this.pool.run('roundTrip', codecId, this.source, {
+            timeoutMs: this.settings.codecTimeoutMs,
+            onStart: () => {
+                if (session !== this.session || this.entries.get(codecId) !== entry) return;
+                entry.state = 'running';
+                this.renderRow(entry);
             }
+        });
+        entry.jobId = job.id;
 
-            const codec = this.codecs[codecName];
-            const codecInfo = this.codecConfig.formats[codecName];
-            let compressedData = null, testDecompressedData = null;
-            let compressionSuccess = false, decompressionSuccess = false;
-            let compressionError = '', decompressionError = '', ratio = 0;
-            let compressionTime = 0, decompressionTime = 0;
-
-            try {
-                this.showStatus(`Compressing with ${codecInfo.name}…`, 'info');
-                await this.yieldToUI();
-                const compResult = await Utils.timeOperation(
-                    `${codecName} compression`,
-                    () => codec.compress(data, {})
-                );
-                compressedData = compResult.result;
-                compressionTime = compResult.duration;
-                compressionSuccess = true;
-                ratio = ((1 - (compressedData.length / data.length)) * 100);
-            } catch (e) {
-                compressionError = e.message;
-            }
-
-            if (compressionSuccess && compressedData) {
-                try {
-                    this.showStatus(`Validating ${codecInfo.name} output…`, 'info');
-                    await this.yieldToUI();
-                    const decompResult = await Utils.timeOperation(
-                        `${codecName} validation decompression`,
-                        () => codec.decompress(compressedData, {})
-                    );
-                    testDecompressedData = decompResult.result;
-                    decompressionTime = decompResult.duration;
-                    decompressionSuccess = (data.length === testDecompressedData.length &&
-                        Utils.calculateCrc32(data) === Utils.calculateCrc32(testDecompressedData));
-                } catch (e) {
-                    decompressionError = e.message;
-                }
-            }
-
-            this.allCompressionResults.push({
-                codecName,
-                originalData: data,
-                compressedData,
-                testDecompressedData,
-                compressionSuccess,
-                decompressionSuccess,
-                compressionError,
-                decompressionError,
-                ratio: parseFloat(ratio),
-                compressionTime,
-                decompressionTime,
-            });
-            this.updateCompressionResultsUI();
-            await new Promise(resolve => requestAnimationFrame(resolve));
-
-            if (compressionSuccess && decompressionSuccess) {
-                this.showStatus(`${codecInfo.name} done (${ratio.toFixed(2)}% savings)`, 'success');
-            } else if (compressionSuccess) {
-                this.showStatus(`${codecInfo.name} compressed but validation failed`, 'warning');
+        job.promise.then((outcome) => {
+            if (session !== this.session || this.entries.get(codecId) !== entry) return;
+            entry.compressTime = outcome.compressTime;
+            entry.decompressTime = outcome.decompressTime;
+            entry.error = outcome.error;
+            if (outcome.compressed && outcome.valid) {
+                entry.state = 'done';
+                entry.compressed = outcome.compressed;
+                entry.size = outcome.compressed.length;
+                entry.savedPercent = (1 - entry.size / this.source.length) * 100;
             } else {
-                this.showStatus(`${codecInfo.name} failed: ${compressionError}`, 'error');
+                entry.state = 'failed';
+            }
+            this.onEntrySettled();
+        }).catch((error) => {
+            if (session !== this.session || this.entries.get(codecId) !== entry) return;
+            if (error instanceof JobCancelled) {
+                entry.state = 'stopped';
+                entry.error = 'Stopped before it finished';
+            } else if (error instanceof JobTimeout) {
+                entry.state = 'stopped';
+                entry.error = `${error.message}; this codec needs more time than allowed for a file this size`;
+            } else {
+                entry.state = 'failed';
+                entry.error = error.message;
+            }
+            this.onEntrySettled();
+        });
+    }
+
+    onEntrySettled() {
+        this.renderBoard();
+        if (this.pendingCount() === 0) {
+            const best = this.bestEntry();
+            if (best) {
+                const info = CODEC_CONFIG.formats[best.codecId];
+                this.showStatus(`Done. Smallest: ${info.name}, ${Utils.formatByteCount(best.size)}.`, 'success');
+            } else {
+                this.showStatus('Done, but no codec produced a valid stream.', 'warning', { persist: true });
+            }
+        }
+    }
+
+    /** Stop every codec that has not finished yet. */
+    cancelRun() {
+        for (const entry of this.entries.values()) {
+            if (entry.state === 'queued' || entry.state === 'running') this.pool.cancel(entry.jobId);
+        }
+    }
+
+    /** Called when a codec is switched on or off in the picker. */
+    codecToggled(codecId) {
+        if (!this.source) return;
+        if (isCodecEnabled(codecId)) {
+            this.runCodec(codecId);
+        } else {
+            const entry = this.entries.get(codecId);
+            if (entry) {
+                this.entries.delete(codecId);
+                this.openDetails.delete(codecId);
+                if (entry.state === 'queued' || entry.state === 'running') this.pool.cancel(entry.jobId);
+            }
+        }
+        this.renderBoard();
+    }
+
+    /** Called after "all" or "none" in the picker. */
+    codecsChanged() {
+        if (!this.source) return;
+        for (const codecId of Array.from(this.entries.keys())) {
+            if (!isCodecEnabled(codecId)) this.codecToggled(codecId);
+        }
+        for (const codecId of this.scheduleOrder(getEnabledCodecsInOrder())) this.runCodec(codecId);
+        this.renderBoard();
+    }
+
+    pendingCount() {
+        let count = 0;
+        for (const entry of this.entries.values()) {
+            if (entry.state === 'queued' || entry.state === 'running') count += 1;
+        }
+        return count;
+    }
+
+    bestEntry() {
+        let best = null;
+        for (const entry of this.entries.values()) {
+            if (entry.state === 'done' && (best === null || entry.size < best.size)) best = entry;
+        }
+        return best;
+    }
+
+    /* ------------------------------------------------------------------ */
+    /* Downloads                                                          */
+    /* ------------------------------------------------------------------ */
+
+    downloadResult(entry) {
+        if (!entry.compressed) return;
+        const filename = `${this.file.baseName}_${entry.codecId}${getFileExtension(entry.codecId)}`;
+        Utils.downloadBlob(entry.compressed, filename);
+        this.showStatus(`Downloaded ${filename}`, 'success');
+    }
+
+    downloadUnpacked() {
+        if (!this.unpacked || !this.unpacked.data) return;
+        const filename = `${this.file.baseName}_unpacked.bin`;
+        Utils.downloadBlob(this.unpacked.data, filename);
+        this.showStatus(`Downloaded ${filename}`, 'success');
+    }
+
+    /* ------------------------------------------------------------------ */
+    /* Source panel                                                       */
+    /* ------------------------------------------------------------------ */
+
+    renderSource() {
+        const { sourceSection, sourceFacts, sourceActions, sourceDump } = this.elements;
+        const file = this.file;
+        const fact = (label, value, tone) => [
+            el('dt', { text: label }),
+            el('dd', { text: value, class: tone ? `tone-${tone}` : null })
+        ];
+
+        const facts = [
+            ...fact('File', file.name),
+            ...fact('Size', Utils.formatByteCount(file.bytes.length)),
+            ...fact('CRC-32', Utils.formatCrc32(Utils.calculateCrc32(file.bytes)))
+        ];
+
+        sourceActions.replaceChildren();
+        if (!file.format) {
+            facts.push(...fact('Kind', 'Raw data'));
+        } else {
+            const info = CODEC_CONFIG.formats[file.format];
+            if (!this.unpacked) {
+                facts.push(...fact('Kind', `${info.name} stream, unpacking`));
+            } else if (this.unpacked.data) {
+                const data = this.unpacked.data;
+                facts.push(
+                    ...fact('Kind', `${info.name} stream`, 'good'),
+                    ...fact('Unpacked size', Utils.formatByteCount(data.length)),
+                    ...fact('Unpacked CRC-32', Utils.formatCrc32(Utils.calculateCrc32(data))),
+                    ...fact('Unpack time', Utils.formatDuration(this.unpacked.time))
+                );
+                sourceActions.append(el('button', {
+                    type: 'button',
+                    class: 'button',
+                    text: 'Download unpacked data',
+                    onclick: () => this.downloadUnpacked()
+                }));
+            } else {
+                facts.push(
+                    ...fact('Kind', `Named like ${info.name}, but it does not unpack`, 'bad'),
+                    ...fact('Reason', this.unpacked.error || 'Unknown error')
+                );
             }
         }
 
-        this.updateCompressionResultsUI();
-        this.showStatus(`Compression completed with ${enabledCount} codecs`, 'success');
+        sourceFacts.replaceChildren(...facts);
+        sourceDump.textContent = Utils.hexDump(this.source, 128);
+        sourceSection.hidden = false;
     }
 
-    /**
-     * Display compression results sorted by efficiency
-     */
-    displaySortedResults() {
-        this.updateCompressionResultsUI();
+    /* ------------------------------------------------------------------ */
+    /* Results board                                                      */
+    /* ------------------------------------------------------------------ */
+
+    sortedEntries() {
+        const stateRank = { done: 0, running: 1, queued: 2, failed: 3, stopped: 3 };
+        const name = (entry) => CODEC_CONFIG.formats[entry.codecId].name;
+        const entries = Array.from(this.entries.values());
+
+        entries.sort((a, b) => {
+            if (this.sortBy === 'name') return name(a).localeCompare(name(b));
+            if (stateRank[a.state] !== stateRank[b.state]) return stateRank[a.state] - stateRank[b.state];
+            if (a.state === 'done') {
+                if (this.sortBy === 'unpack' && a.decompressTime !== b.decompressTime) {
+                    return a.decompressTime - b.decompressTime;
+                }
+                if (a.size !== b.size) return a.size - b.size;
+            }
+            return name(a).localeCompare(name(b));
+        });
+        return entries;
     }
 
-    /**
-     * Download decompressed data
-     */
-    downloadDecompressed() {
-        if (this.decompressedData) {
-            const filename = `${this.originalFileName}_decompressed.bin`;
-            Utils.downloadBlob(this.decompressedData, filename);
-            this.showStatus(`Downloaded: ${filename}`, 'success');
+    renderBoard() {
+        const { board, resultsSection } = this.elements;
+        if (!this.source) {
+            resultsSection.hidden = true;
+            return;
+        }
+        resultsSection.hidden = false;
+
+        const best = this.bestEntry();
+        const entries = this.sortedEntries();
+        const wanted = new Set(entries.map((entry) => entry.codecId));
+
+        for (const [codecId, row] of this.rows) {
+            if (!wanted.has(codecId)) {
+                row.remove();
+                this.rows.delete(codecId);
+            }
+        }
+
+        let rank = 0;
+        let previous = null;
+        for (const entry of entries) {
+            if (entry.state === 'done') rank += 1;
+            const row = this.renderRow(entry, entry.state === 'done' ? rank : 0, entry === best);
+            // Only move a row when its position changed, to keep focus and scroll steady.
+            const expectedNext = previous ? previous.nextSibling : board.firstChild;
+            if (row !== expectedNext) board.insertBefore(row, expectedNext);
+            previous = row;
+        }
+
+        this.renderSummary(best);
+    }
+
+    renderSummary(best) {
+        const { summaryText, progress, progressText, cancelButton, bestButton, emptyNote } = this.elements;
+        const total = this.entries.size;
+        const pending = this.pendingCount();
+        const finished = total - pending;
+
+        emptyNote.hidden = total !== 0;
+        progress.max = Math.max(total, 1);
+        progress.value = finished;
+        progressText.textContent = pending > 0
+            ? `${finished} of ${total} codecs done`
+            : `${total} ${total === 1 ? 'codec' : 'codecs'} done`;
+        cancelButton.hidden = pending === 0;
+        bestButton.hidden = best === null;
+
+        const original = Utils.formatByteCount(this.source.length);
+        if (best) {
+            const info = CODEC_CONFIG.formats[best.codecId];
+            const lead = pending > 0 ? 'Smallest so far' : 'Smallest';
+            summaryText.textContent = `${original} in. ${lead}: ${Utils.formatByteCount(best.size)} with ${info.name}.`;
+            bestButton.textContent = `Download smallest (${getFileExtension(best.codecId)})`;
+        } else {
+            summaryText.textContent = `${original} in.`;
         }
     }
 
     /**
-     * Use decompressed data as new input
+     * Create or refresh the row of one codec.
+     * @returns {HTMLLIElement}
      */
-    useDecompressedAsInput() {
-        if (this.decompressedData) {
-            // Reset everything and use decompressed data as new input
-            this.resetWorkflow();
-            this.originalData = new Uint8Array(this.decompressedData);
-            this.compressionFormat = null;
-            this.originalFileName = this.originalFileName + '_decompressed';
-
-            document.getElementById('fileName').textContent = `${this.originalFileName}.bin (from decompression)`;
-
-            // Show file analysis for decompressed data
-            this.displayFileAnalysis(`${this.originalFileName}.bin`, this.originalData, null);
-
-            // Process as raw data
-            this.totalCodecCount = getEnabledCodecCount();
-            this.updateCompressionResultsUI();
-            this.showStatus('Recompressing decompressed data…', 'info');
-            setTimeout(async () => {
-                await this.runAllCompressions(this.originalData);
-                this.displaySortedResults();
-                this.showStatus('Recompressed decompressed data in all formats', 'success');
-            }, 100);
+    renderRow(entry, rank = null, isBest = false) {
+        let row = this.rows.get(entry.codecId);
+        if (!row) {
+            row = el('li', { class: 'score' });
+            this.rows.set(entry.codecId, row);
         }
+        if (rank === null) {
+            // State-only refresh (queued -> running): keep the rank it had.
+            rank = Number(row.dataset.rank || 0);
+            isBest = row.dataset.best === 'yes';
+        }
+
+        const signature = [entry.state, rank, isBest, this.openDetails.has(entry.codecId), entry.size].join('|');
+        if (row.dataset.signature === signature) return row;
+        row.dataset.signature = signature;
+        row.dataset.state = entry.state;
+        row.dataset.rank = String(rank);
+        row.dataset.best = isBest ? 'yes' : 'no';
+
+        const info = CODEC_CONFIG.formats[entry.codecId];
+        const settled = entry.state !== 'queued' && entry.state !== 'running';
+        const open = settled && this.openDetails.has(entry.codecId);
+        const detailsId = `details-${entry.codecId}`;
+        const done = entry.state === 'done';
+
+        let figure;
+        let note;
+        if (done) {
+            const larger = entry.savedPercent < 0;
+            figure = el('p', { class: 'score-size' }, [
+                el('span', { class: 'score-bytes', text: entry.size.toLocaleString('en-US') }),
+                el('span', { class: 'score-unit', text: entry.size === 1 ? ' byte' : ' bytes' })
+            ]);
+            note = el('p', {
+                class: larger ? 'score-note tone-bad' : 'score-note',
+                text: larger
+                    ? `${Math.abs(entry.savedPercent).toFixed(1)}% larger than the original`
+                    : `${entry.savedPercent.toFixed(1)}% smaller, verified`
+            });
+        } else {
+            figure = el('p', { class: 'score-size score-size-pending', text: STATE_LABELS[entry.state] });
+            note = el('p', {
+                class: entry.error ? 'score-note tone-bad' : 'score-note',
+                text: entry.error || (entry.state === 'running' ? 'Working on it' : '')
+            });
+        }
+
+        const meter = el('div', { class: 'score-meter', 'aria-hidden': 'true' }, [el('span')]);
+        const fill = done ? Math.max(2, Math.min(100, (entry.size / this.source.length) * 100)) : 0;
+        meter.firstChild.style.width = `${fill}%`;
+
+        const actions = el('div', { class: 'score-actions' }, [
+            done && el('button', {
+                type: 'button',
+                class: isBest ? 'button button-primary' : 'button',
+                text: `Download ${getFileExtension(entry.codecId)}`,
+                'aria-label': `Download the ${info.name} file`,
+                onclick: () => this.downloadResult(entry)
+            }),
+            entry.state === 'running' && el('button', {
+                type: 'button',
+                class: 'button button-quiet',
+                text: 'Skip',
+                'aria-label': `Skip ${info.name}`,
+                onclick: () => this.pool.cancel(entry.jobId)
+            }),
+            entry.state !== 'queued' && entry.state !== 'running' && el('button', {
+                type: 'button',
+                class: 'button button-quiet',
+                text: open ? 'Hide details' : 'Details',
+                'aria-expanded': open ? 'true' : 'false',
+                'aria-controls': detailsId,
+                onclick: () => {
+                    if (this.openDetails.has(entry.codecId)) this.openDetails.delete(entry.codecId);
+                    else this.openDetails.add(entry.codecId);
+                    const refreshed = this.renderRow(entry);
+                    const toggle = refreshed.querySelector('[aria-controls]');
+                    if (toggle) toggle.focus();
+                }
+            })
+        ]);
+
+        const parts = [
+            el('span', { class: 'score-rank', text: rank > 0 ? String(rank) : '-', 'aria-label': rank > 0 ? `Rank ${rank}` : 'Not ranked' }),
+            el('div', { class: 'score-main' }, [
+                el('h3', { class: 'score-name' }, [
+                    info.name,
+                    isBest && el('span', { class: 'score-badge', text: 'Smallest' })
+                ]),
+                meter,
+                note
+            ]),
+            figure,
+            actions
+        ];
+        if (open) parts.push(this.renderDetails(entry, info, detailsId));
+        row.replaceChildren(...parts);
+        return row;
     }
 
-    /**
-     * Reset the workflow to initial state
-     */
-    resetWorkflow() {
-        // Hide all workflow sections
-        document.getElementById('fileAnalysisSection').classList.add('hidden');
-        document.getElementById('decompressionSection').classList.add('hidden');
-        document.getElementById('compressionSection').classList.add('hidden');
-        this.hideStatusMessage(true);
+    renderDetails(entry, info, detailsId) {
+        const category = CODEC_CONFIG.categories[info.category] || 'Other';
+        const facts = [
+            ['By', `${info.author} (${info.year})`],
+            ['Family', category],
+            ['About', info.description]
+        ];
+        if (info.notes) facts.push(['Notes', info.notes]);
+        if (entry.state === 'done' || entry.compressTime > 0) {
+            facts.push(['Pack time', Utils.formatDuration(entry.compressTime)]);
+        }
+        if (entry.state === 'done') {
+            facts.push(
+                ['Unpack time', Utils.formatDuration(entry.decompressTime)],
+                ['CRC-32 of the packed file', Utils.formatCrc32(Utils.calculateCrc32(entry.compressed))]
+            );
+        }
 
-        // Reset data
-        this.decompressedData = null;
-        this.allCompressionResults = [];
-        this.totalCodecCount = 0;
-        this.updateCompressionResultsUI();
+        const list = el('dl', { class: 'facts' });
+        for (const [label, value] of facts) {
+            list.append(el('dt', { text: label }), el('dd', { text: value }));
+        }
+        return el('div', { class: 'score-details', id: detailsId }, [
+            list,
+            entry.compressed && el('pre', { class: 'dump', tabindex: '0', text: Utils.hexDump(entry.compressed, 64) })
+        ]);
     }
+
+    /* ------------------------------------------------------------------ */
+    /* Status line                                                        */
+    /* ------------------------------------------------------------------ */
 
     /**
      * Show status message
      * @param {string} message - Message to display
      * @param {string} type - Message type (success, error, warning, info)
+     * @param {{persist?: boolean}} options - Errors stay until dismissed by default
      */
     showStatus(message, type, options = {}) {
-        const statusDiv = document.getElementById('statusMessage');
-        if (!statusDiv) return;
+        const { status, statusText } = this.elements;
+        const persist = options.persist ?? (type === 'error');
 
-        const shouldPersist = options.persist ?? (type === 'error');
+        statusText.textContent = message;
+        status.dataset.type = type;
+        status.hidden = false;
 
-        statusDiv.textContent = message;
-        statusDiv.className = `status-message ${type}`;
-        statusDiv.classList.remove('hidden', 'hiding', 'showing');
-
-        // Force reflow so the animation restarts each time
-        void statusDiv.offsetWidth;
-        statusDiv.classList.add('showing');
-
-        if (shouldPersist) {
-            this.clearStatusHideTimer();
-        } else {
-            this.scheduleStatusHide();
-        }
+        clearTimeout(this.statusTimer);
+        this.statusTimer = persist ? null : setTimeout(() => this.hideStatus(), STATUS_HIDE_DELAY);
     }
 
-    /**
-     * Refresh the list of enabled codecs (called when user toggles codecs)
-     */
-    refreshEnabledCodecs() {
-        const enabledCount = getEnabledCodecCount();
-        if (enabledCount === 0) {
-            this.showStatus('⚠ No codecs enabled for compression testing!', 'warning');
-        }
-        console.log(`Refreshed codec list: ${enabledCount} codecs enabled`);
-    }
-
-    async yieldToUI() {
-        return new Promise(resolve => requestAnimationFrame(resolve));
-    }
-
-    updateCompressionResultsUI() {
-        const container = document.getElementById('compressionContent');
-        const section = document.getElementById('compressionSection');
-        if (!container || !section) return;
-
-        const total = this.totalCodecCount || this.allCompressionResults.length;
-
-        container.innerHTML = '';
-        if (this.allCompressionResults.length > 0) {
-            this.allCompressionResults.sort((a, b) => b.ratio - a.ratio);
-        }
-
-        this.allCompressionResults.forEach(result => {
-            const resultBox = document.createElement('div');
-            resultBox.className = 'result-box';
-
-            let validationMessage = '';
-            if (!result.compressionSuccess) {
-                validationMessage = `⚠ COMPRESSION FAILED: ${result.compressionError}`;
-            } else if (!result.decompressionSuccess) {
-                validationMessage = `⚠ DECOMPRESSION FAILED: ${result.decompressionError || 'DATA MISMATCH'}`;
-            } else {
-                validationMessage = '✔ DECOMPRESSION VALIDATED';
-            }
-
-            const compressedSize = result.compressedData ? result.compressedData.length : 0;
-            const originalCrc = '0x' + Utils.calculateCrc32(result.originalData).toString(16).toUpperCase().padStart(8, '0');
-            const decompressedCrc = result.testDecompressedData ?
-                '0x' + Utils.calculateCrc32(result.testDecompressedData).toString(16).toUpperCase().padStart(8, '0') : 'N/A';
-
-            const info = this.codecConfig.formats[result.codecName];
-            const extensionLabel = getFileExtension(result.codecName).toUpperCase();
-            const validationClass = (result.compressionSuccess && result.decompressionSuccess)
-                ? 'validation-message success'
-                : 'validation-message error';
-
-            resultBox.innerHTML = `
-                <h3 title="${info.description}">${info.name}</h3>
-                <div class="codec-info">
-                    <p>BY ${info.author.toUpperCase()} (${info.year})</p>
-                </div>
-                <div class="status-info">
-                    <p>COMPRESSED SIZE: <span>${Utils.formatFileSize(compressedSize)}</span> (${compressedSize} bytes)</p>
-                    <p>COMPRESSION RATIO: <span>${result.ratio.toFixed(2)}%</span></p>
-                    <p>COMPRESS TIME: <span class="text-accent-cyan">${result.compressionTime.toFixed(2)} ms</span></p>
-                    <p>DECOMPRESS TIME: <span class="text-accent-cyan">${result.decompressionTime.toFixed(2)} ms</span></p>
-                    <p>ORIGINAL CRC-32: <span>${originalCrc}</span></p>
-                    <p>DECOMPRESSED CRC-32: <span>${decompressedCrc}</span></p>
-                    <p class="${validationClass}">${validationMessage}</p>
-                </div>
-                <pre>${Utils.arrayToHex(result.compressedData)}</pre>
-                ${result.compressionSuccess ?
-                    `<button class="action-button download-btn" data-codec="${result.codecName}"><span>DOWNLOAD ${extensionLabel}</span></button>` :
-                    `<button class="action-button" disabled><span>DOWNLOAD (FAILED)</span></button>`}
-            `;
-
-            container.appendChild(resultBox);
-
-            if (result.compressionSuccess) {
-                resultBox.querySelector('.download-btn').addEventListener('click', (e) => {
-                    const button = e.currentTarget;
-                    const codec = button.dataset.codec;
-                    const extension = getFileExtension(codec);
-                    const filename = `${this.originalFileName}_${codec}${extension}`;
-                    Utils.downloadBlob(result.compressedData, filename);
-                    this.showStatus(`Downloaded: ${filename}`, 'success');
-                });
-            }
-        });
-
-        const remaining = Math.max(0, total - this.allCompressionResults.length);
-        for (let i = 0; i < remaining; i++) {
-            container.insertAdjacentHTML('beforeend', `
-                <div class="result-box skeleton-card">
-                    <div class="skeleton-block skeleton-title"></div>
-                    <div class="skeleton-block skeleton-meta"></div>
-                    <div class="skeleton-block skeleton-meta half"></div>
-                    <div class="skeleton-block skeleton-text"></div>
-                    <div class="skeleton-block skeleton-text"></div>
-                    <div class="skeleton-block skeleton-text short"></div>
-                    <div class="skeleton-block skeleton-button"></div>
-                </div>
-            `);
-        }
-
-        if (total > 0) {
-            section.classList.remove('hidden');
-        } else {
-            section.classList.add('hidden');
-        }
-    }
-
-    clearStatusHideTimer() {
-        if (this.statusHideTimer) {
-            clearTimeout(this.statusHideTimer);
-            this.statusHideTimer = null;
-        }
-    }
-
-    scheduleStatusHide() {
-        this.clearStatusHideTimer();
-        this.statusHideTimer = setTimeout(() => this.hideStatusMessage(), this.statusAutoHideDelay);
-    }
-
-    hideStatusMessage(immediate = false) {
-        const statusDiv = document.getElementById('statusMessage');
-        if (!statusDiv || statusDiv.classList.contains('hidden')) {
-            this.clearStatusHideTimer();
-            return;
-        }
-
-        this.clearStatusHideTimer();
-
-        if (immediate) {
-            statusDiv.classList.remove('showing', 'hiding');
-            statusDiv.classList.add('hidden');
-            return;
-        }
-
-        statusDiv.classList.remove('showing');
-        statusDiv.classList.add('hiding');
-
-        const onAnimationEnd = () => {
-            statusDiv.classList.add('hidden');
-            statusDiv.classList.remove('hiding');
-        };
-
-        statusDiv.addEventListener('animationend', onAnimationEnd, { once: true });
+    hideStatus() {
+        clearTimeout(this.statusTimer);
+        this.statusTimer = null;
+        this.elements.status.hidden = true;
     }
 }
-

@@ -241,77 +241,67 @@ export const CODEC_CONFIG = {
     
     // Global settings
     settings: {
-        maxFileSize: 256 * 1024, // 256KB
+        maxFileSize: 256 * 1024, // 256KB, enforced before a file is read
+        codecTimeoutMs: 5 * 60 * 1000, // a codec still packing after this is stopped
+        decodeTimeoutMs: 30 * 1000, // unpacking the loaded file
+        // Codecs that take the longest; they are scheduled after the quick ones
+        // so the first results show up right away.
+        slowCodecs: ['zx0', 'zx0classic', 'zx1', 'exomizer', 'aplib', 'amyz', 'upkr'],
         enableDebugMode: false,
         defaultCompressionOrder: ['amyz', 'zx0', 'zx1', 'zx2', 'zx0classic', 'aplib', 'megalz', 'exomizer', 'upkr', 'msc1', 'dan3', 'dan2', 'dan1', 'zx7', 'pletter', 'bitbuster12', 'nibble', 'lzf', 'mdkrle', 'splitrle']
     }
 };
 
+const codecInstances = new Map();
+
 /**
- * Dynamically load all enabled codecs
+ * Get the (cached) instance of one codec, loading its module on first use.
+ * Works the same in the page and inside a Web Worker.
+ * @param {string} codecId - The codec identifier
+ * @returns {Promise<Object>} The codec instance
+ */
+export function getCodecInstance(codecId) {
+    if (!codecInstances.has(codecId)) {
+        const config = Object.hasOwn(CODEC_CONFIG.formats, codecId) ? CODEC_CONFIG.formats[codecId] : null;
+        if (!config) {
+            return Promise.reject(new Error(`Unknown codec: ${codecId}`));
+        }
+        const loading = import(config.module).then((module) => {
+            const CodecClass = module[config.className];
+            if (!CodecClass) {
+                throw new Error(`Class ${config.className} not found in ${config.module}`);
+            }
+            const instance = new CodecClass();
+            if (!validateCodecInterface(instance)) {
+                throw new Error(`Codec ${codecId} does not implement required interface`);
+            }
+            return instance;
+        });
+        // A failed load is not cached, so a later call can try again.
+        loading.catch(() => codecInstances.delete(codecId));
+        codecInstances.set(codecId, loading);
+    }
+    return codecInstances.get(codecId);
+}
+
+/**
+ * Load every enabled codec at once (used by tests and tools; the app itself
+ * loads codecs one by one inside its workers).
  * @returns {Promise<Object>} Object containing loaded codec instances
  */
 export async function loadCodecs() {
     const codecs = {};
-    const loadPromises = [];
-    
-    for (const [codecId, config] of Object.entries(CODEC_CONFIG.formats)) {
-        if (!config.enabled) {
-            console.log(`Skipping disabled codec: ${codecId}`);
-            continue;
-        }
-        
-        const loadPromise = loadCodec(codecId, config)
-            .then(codec => {
-                if (codec) {
-                    codecs[codecId] = codec;
-                    console.log(`✅ Loaded codec: ${config.name}`);
-                } else {
-                    console.warn(`❌ Failed to load codec: ${codecId}`);
-                }
-            })
-            .catch(error => {
-                console.error(`❌ Error loading codec ${codecId}:`, error);
-            });
-            
-        loadPromises.push(loadPromise);
-    }
-    
-    // Wait for all codecs to load (or fail)
-    await Promise.all(loadPromises);
-    
-    console.log(`Loaded ${Object.keys(codecs).length} out of ${Object.keys(CODEC_CONFIG.formats).filter(k => CODEC_CONFIG.formats[k].enabled).length} codecs`);
-    return codecs;
-}
+    const enabledIds = Object.keys(CODEC_CONFIG.formats).filter((id) => CODEC_CONFIG.formats[id].enabled);
 
-/**
- * Load a single codec module
- * @param {string} codecId - The codec identifier
- * @param {Object} config - The codec configuration
- * @returns {Promise<Object|null>} The codec instance or null if failed
- */
-async function loadCodec(codecId, config) {
-    try {
-        const module = await import(config.module);
-        const CodecClass = module[config.className];
-        
-        if (!CodecClass) {
-            throw new Error(`Class ${config.className} not found in ${config.module}`);
+    await Promise.all(enabledIds.map(async (codecId) => {
+        try {
+            codecs[codecId] = await getCodecInstance(codecId);
+        } catch (error) {
+            console.error(`Failed to load codec ${codecId}:`, error);
         }
-        
-        const codecInstance = new CodecClass();
-        
-        // Validate codec interface
-        if (!validateCodecInterface(codecInstance)) {
-            throw new Error(`Codec ${codecId} does not implement required interface`);
-        }
-        
-        return codecInstance;
-        
-    } catch (error) {
-        console.error(`Failed to load codec ${codecId}:`, error);
-        return null;
-    }
+    }));
+
+    return codecs;
 }
 
 /**
@@ -348,7 +338,10 @@ export function getFileExtension(codecId) {
  * @returns {string|null} The detected codec ID or null
  */
 export function detectCompressionFormat(fileName) {
-    const ext = '.' + fileName.toLowerCase().split('.').pop();
+    const name = String(fileName).toLowerCase();
+    const dot = name.lastIndexOf('.');
+    if (dot <= 0) return null; // no extension
+    const ext = name.slice(dot);
     
     for (const [codecId, config] of Object.entries(CODEC_CONFIG.formats)) {
         if (config.extensions.includes(ext)) {
@@ -375,6 +368,16 @@ export function getEnabledCodecsInOrder() {
     const enabledCodecs = Object.keys(CODEC_CONFIG.formats).filter(
         id => CODEC_CONFIG.formats[id].enabled
     );
+    return sortCodecIds(enabledCodecs);
+}
+
+/**
+ * Sort codec IDs in the preferred processing order
+ * @param {string[]} codecIds - Codec identifiers to sort
+ * @returns {string[]} The same array, sorted
+ */
+export function sortCodecIds(codecIds) {
+    const enabledCodecs = codecIds;
     
     // Sort by default order, then alphabetically for any not in default order
     const defaultOrder = CODEC_CONFIG.settings.defaultCompressionOrder;
@@ -418,8 +421,6 @@ export function addCodecConfig(codecId, config) {
         category: 'custom',
         ...config
     };
-    
-    console.log(`Added codec configuration: ${codecId}`);
 }
 
 /**
@@ -430,7 +431,6 @@ export function addCodecConfig(codecId, config) {
 export function setCodecEnabled(codecId, enabled) {
     if (CODEC_CONFIG.formats[codecId]) {
         CODEC_CONFIG.formats[codecId].enabled = enabled;
-        console.log(`Codec ${codecId} ${enabled ? 'enabled' : 'disabled'}`);
     } else {
         console.warn(`Codec ${codecId} not found`);
     }
@@ -461,7 +461,6 @@ export function toggleCodec(codecId, enabled = null) {
         }
         
         const newState = CODEC_CONFIG.formats[codecId].enabled;
-        console.log(`Codec ${codecId} ${newState ? 'enabled' : 'disabled'} for compression testing`);
         return true;
     } else {
         console.warn(`Codec ${codecId} not found`);
@@ -493,7 +492,6 @@ export function enableAllCodecs() {
     for (const codecId in CODEC_CONFIG.formats) {
         CODEC_CONFIG.formats[codecId].enabled = true;
     }
-    console.log('All codecs enabled for compression testing');
 }
 
 /**
@@ -503,5 +501,4 @@ export function disableAllCodecs() {
     for (const codecId in CODEC_CONFIG.formats) {
         CODEC_CONFIG.formats[codecId].enabled = false;
     }
-    console.log('All codecs disabled for compression testing');
 }

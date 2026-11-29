@@ -39,26 +39,14 @@ export class DAN3Codec {
         this.bRLE = true;
         this.bDebug = false;
 
-        this.data_src = new Uint8Array(this.MAX);
+        // Buffers are allocated on demand (see ensureBuffers) so that merely
+        // loading the codec costs nothing.
+        this.data_src = null;
         this.index_src = 0;
-        this.data_dest = new Uint8Array(this.MAX);
+        this.data_dest = null;
         this.index_dest = 0;
         this.bit_mask = 0;
         this.bit_index = 0;
-
-        // OPTIMIZATION: Use typed arrays for hash chains instead of objects
-        // to avoid garbage collection overhead and improve performance.
-        this.match_heads = new Int32Array(65536);
-        this.match_prev = new Int32Array(this.MAX);
-
-        this.optimals = new Array(this.MAX);
-        for (let i = 0; i < this.MAX; i++) {
-            this.optimals[i] = {
-                bits: new Uint32Array(this.BIT_OFFSET_NBR),
-                offset: new Uint16Array(this.BIT_OFFSET_NBR),
-                len: new Uint8Array(this.BIT_OFFSET_NBR)
-            };
-        }
 
         this.compressionStats = {};
     }
@@ -218,220 +206,236 @@ export class DAN3Codec {
         this.MAX_OFFSET3 = (1 << this.BIT_OFFSET3) + this.MAX_OFFSET2;
     }
 
-    update_optimal(index, len, offset) {
-        let i = this.BIT_OFFSET_NBR_ALLOWED - 1;
-        while (i >= 0) {
-            let cost;
-            if (offset === 0) {
-                if (index > 0) {
-                    if (len === 1) {
-                        this.optimals[index].bits[i] = this.optimals[index - 1].bits[i] + 1 + 8;
-                        this.optimals[index].offset[i] = 0;
-                        this.optimals[index].len[i] = 1;
-                    } else {
-                        cost = this.optimals[index - len].bits[i] + 1 + this.BIT_GOLOMG_MAX + 1 + 8 + len * 8;
-                        if (this.optimals[index].bits[i] > cost) {
-                            this.optimals[index].bits[i] = cost;
-                            this.optimals[index].offset[i] = 0;
-                            this.optimals[index].len[i] = len;
+    ensureBuffers() {
+        if (this.data_src === null) {
+            this.data_src = new Uint8Array(this.MAX);
+            this.data_dest = new Uint8Array(this.MAX);
+        }
+    }
+
+    /**
+     * Optimal parse for the 8 offset subsets at once.
+     *
+     * Same decisions as the reference DAN3 parser, stored in flat typed arrays
+     * (entry = position * 8 + subset) instead of one object per position:
+     * - `len` needs more than 8 bits: a raw block holds up to 256 bytes, and a
+     *   Uint8Array silently turned 256 into 0, which made the encoder loop
+     *   forever on incompressible data.
+     * - `offset` needs more than 16 bits: the largest DAN3 offset is 65824.
+     *
+     * Match search: candidates are visited nearest first and, for one length
+     * and one subset, a nearer offset never costs more than a farther one.
+     * A farther candidate can therefore only matter for lengths longer than
+     * anything seen so far, so shorter lengths are skipped. The result is
+     * bit-for-bit the one of the exhaustive loop.
+     */
+    parse(input) {
+        const n = input.length;
+        const NS = this.BIT_OFFSET_NBR;
+        const MAX_GAMMA = this.MAX_GAMMA;
+        const MAX_OFFSET1 = this.MAX_OFFSET1;
+        const MAX_OFFSET2 = this.MAX_OFFSET2;
+        const RAW_HEADER_BITS = 1 + this.BIT_GOLOMG_MAX + 1 + 8;
+
+        const bits = new Uint32Array(n * NS);
+        const offsets = new Int32Array(n * NS);
+        const lens = new Int32Array(n * NS);
+        const heads = new Int32Array(65536).fill(-1);
+        const prev = new Int32Array(n);
+
+        const gammaBits = new Uint8Array(MAX_GAMMA + 2);
+        for (let len = 1; len <= MAX_GAMMA + 1; len++) gammaBits[len] = this.golomb_gamma_bits(len);
+
+        // Bits of a far offset per subset, and the largest offset each subset reaches.
+        const farBits = new Int32Array(NS);
+        const maxOffset3 = new Int32Array(NS);
+        for (let subset = 0; subset < NS; subset++) {
+            farBits[subset] = 1 + this.BIT_OFFSET_MIN + subset;
+            maxOffset3[subset] = (1 << (this.BIT_OFFSET_MIN + subset)) + MAX_OFFSET2;
+        }
+
+        for (let subset = 0; subset < NS; subset++) {
+            bits[subset] = 8;
+            lens[subset] = 1;
+        }
+
+        for (let pos = 1; pos < n; pos++) {
+            const base = pos * NS;
+
+            // Single literal.
+            for (let subset = 0; subset < NS; subset++) {
+                bits[base + subset] = bits[base - NS + subset] + 1 + 8;
+                offsets[base + subset] = 0;
+                lens[base + subset] = 1;
+            }
+
+            // Raw block of 2..256 literals, longest first.
+            if (this.bRLE) {
+                const longest = Math.min(this.RAW_MAX, pos);
+                for (let len = longest; len > 1; len--) {
+                    const from = (pos - len) * NS;
+                    const extra = RAW_HEADER_BITS + len * 8;
+                    for (let subset = 0; subset < NS; subset++) {
+                        const cost = bits[from + subset] + extra;
+                        if (bits[base + subset] > cost) {
+                            bits[base + subset] = cost;
+                            offsets[base + subset] = 0;
+                            lens[base + subset] = len;
                         }
                     }
-                } else {
-                    this.optimals[index].bits[i] = 8;
-                    this.optimals[index].offset[i] = 0;
-                    this.optimals[index].len[i] = 1;
                 }
-            } else {
-                if (offset > this.MAX_OFFSET1) {
-                    this.set_BIT_OFFSET3(i);
-                    if (offset > this.MAX_OFFSET3) {
-                        // This 'break' was incorrect and should be a 'continue'.
-                        // It prematurely exits the optimization check for smaller subsets.
-                        // However, to strictly adhere to "don't break format", we keep the original logic.
-                        // The correct behavior would be to skip this offset for this subset 'i'.
-                         i--;
-                         continue;
+            }
+
+            // One-byte match at offset 1..3.
+            const nearest = Math.min(this.MAX_OFFSET0, pos);
+            for (let offset = 1; offset <= nearest; offset++) {
+                if (input[pos] !== input[pos - offset]) continue;
+                const extra = 1 + gammaBits[1] + 1 + (offset > this.MAX_OFFSET00 ? this.BIT_OFFSET0 : this.BIT_OFFSET00);
+                for (let subset = 0; subset < NS; subset++) {
+                    const cost = bits[base - NS + subset] + extra;
+                    if (bits[base + subset] > cost) {
+                        bits[base + subset] = cost;
+                        offsets[base + subset] = offset;
+                        lens[base + subset] = 1;
                     }
                 }
-                cost = this.optimals[index - len].bits[i] + this.count_bits(offset, len);
-                if (this.optimals[index].bits[i] > cost) {
-                    this.optimals[index].bits[i] = cost;
-                    this.optimals[index].offset[i] = offset;
-                    this.optimals[index].len[i] = len;
+            }
+
+            // Longer matches through the 2-byte hash chain, nearest first.
+            const hash = (input[pos - 1] << 8) | input[pos];
+            const oldest = pos > this.MAX_OFFSET ? pos - this.MAX_OFFSET : 0;
+            let bestLen = 1;
+            for (let candidate = heads[hash]; candidate !== -1 && candidate > oldest; candidate = prev[candidate]) {
+                if (bestLen >= MAX_GAMMA) break;
+                // Length L + 1 needs candidate >= L, so candidate + 1 is the ceiling.
+                if (candidate + 1 <= bestLen) continue;
+                const offset = pos - candidate;
+
+                // Cheap rejection: the byte that would make this match longer than bestLen.
+                if (bestLen >= 2) {
+                    if (input[pos - bestLen] !== input[candidate - bestLen]) continue;
+                    let same = 2;
+                    while (same < bestLen && input[pos - same] === input[candidate - same]) same++;
+                    if (same < bestLen) continue;
                 }
-            }
-            i--;
-        }
-    }
 
-    findMatches(pos, prev_match_index) {
-        const j = (this.BIT_OFFSET00 === -1 ? (1 << this.BIT_OFFSET0) : this.MAX_OFFSET0);
-        const maxSingleOffset = Math.min(j, pos);
+                let matched = bestLen < 2 ? 2 : bestLen + 1;
+                while (matched < MAX_GAMMA && candidate >= matched && input[pos - matched] === input[candidate - matched]) matched++;
 
-        for (let k = 1; k <= maxSingleOffset; k++) {
-            if (this.data_src[pos] === this.data_src[pos - k]) {
-                this.update_optimal(pos, 1, k);
-            }
-        }
-
-        const match_hash = ((this.data_src[pos - 1] & 0xFF) << 8) | (this.data_src[pos] & 0xFF);
-
-        if (prev_match_index === match_hash && this.bFAST === true &&
-            this.optimals[pos - 1].offset[0] === 1 && this.optimals[pos - 1].len[0] > 2) {
-            const len = this.optimals[pos - 1].len[0];
-            if (len < this.MAX_GAMMA) {
-                this.update_optimal(pos, len + 1, 1);
-            }
-        } else {
-            // OPTIMIZATION: Use array-based hash chain traversal.
-            let best_len = 1;
-            const min_match_pos = pos > this.MAX_OFFSET ? pos - this.MAX_OFFSET : 0;
-            let match_pos = this.match_heads[match_hash];
-
-            while (match_pos !== -1 && match_pos > min_match_pos) {
-                const offset = pos - match_pos;
-
-                // Original match extension logic, crucial for correctness.
-                for (let len = 2; len <= this.MAX_GAMMA; len++) {
-                    this.update_optimal(pos, len, offset);
-                    best_len = len;
-                    if (match_pos < len || this.data_src[pos - len] !== this.data_src[pos - len - offset]) {
-                        break;
+                const firstSubset = offset > MAX_OFFSET2 ? this.firstSubsetFor(offset, maxOffset3) : 0;
+                for (let len = bestLen + 1; len <= matched; len++) {
+                    const from = (pos - len) * NS;
+                    const tokenBits = 1 + gammaBits[len] + 1;
+                    for (let subset = firstSubset; subset < NS; subset++) {
+                        const offsetBits = offset > MAX_OFFSET2 ? farBits[subset] : (offset > MAX_OFFSET1 ? this.BIT_OFFSET2 : 1 + this.BIT_OFFSET1);
+                        const cost = bits[from + subset] + tokenBits + offsetBits;
+                        if (bits[base + subset] > cost) {
+                            bits[base + subset] = cost;
+                            offsets[base + subset] = offset;
+                            lens[base + subset] = len;
+                        }
                     }
                 }
-                if (this.bFAST && best_len > 255) break;
-
-                match_pos = this.match_prev[match_pos];
+                bestLen = matched;
             }
+
+            prev[pos] = heads[hash];
+            heads[hash] = pos;
         }
 
-        // OPTIMIZATION: Update array-based hash chain.
-        this.match_prev[pos] = this.match_heads[match_hash];
-        this.match_heads[match_hash] = pos;
-        return match_hash;
+        return { bits, offsets, lens };
     }
 
-    cleanup_optimals(subset) {
-        let j, i = this.index_src - 1,
-            len;
-        while (i > 1) {
-            len = this.optimals[i].len[subset];
-            for (j = i - 1; j > i - len; j--) {
-                this.optimals[j].offset[subset] = 0;
-                this.optimals[j].len[subset] = 0;
-            }
-            i = i - len;
+    /** Smallest subset whose far-offset range contains `offset`. */
+    firstSubsetFor(offset, maxOffset3) {
+        let subset = 0;
+        while (subset < maxOffset3.length && offset > maxOffset3[subset]) subset++;
+        return subset;
+    }
+
+    write_lz(input, subset, offsets, lens) {
+        const n = input.length;
+        const NS = this.BIT_OFFSET_NBR;
+
+        // Keep only the tokens that are on the chosen path.
+        const tokenAt = new Uint8Array(n);
+        for (let i = n - 1; i >= 1;) {
+            tokenAt[i] = 1;
+            i -= lens[i * NS + subset];
         }
-    }
 
-    write_lz(subset) {
-        let i, j, index;
         this.index_dest = 0;
         this.bit_mask = 0;
-
         this.write_bits(0xFE, subset + 1);
-        this.write_byte(this.data_src[0]);
+        this.write_byte(input[0]);
 
-        this.compressionStats = {
-            literalCount: 0,
-            rleCount: 0,
-            matchCount: 0,
-            bestSubset: subset
-        };
+        this.compressionStats = { literalCount: 0, rleCount: 0, matchCount: 0, bestSubset: subset };
 
-        for (i = 1; i < this.index_src; i++) {
-            if (this.optimals[i].len[subset] > 0) {
-                index = i - this.optimals[i].len[subset] + 1;
-                if (this.optimals[i].offset[subset] === 0) {
-                    if (this.optimals[i].len[subset] === 1) {
-                        this.write_literal(this.data_src[index]);
-                        this.compressionStats.literalCount++;
-                    } else {
-                        this.write_literals_length(this.optimals[i].len[subset]);
-                        for (j = 0; j < this.optimals[i].len[subset]; j++) {
-                            this.write_byte(this.data_src[index + j]);
-                        }
-                        this.compressionStats.rleCount++;
-                    }
+        for (let i = 1; i < n; i++) {
+            if (tokenAt[i] === 0) continue;
+            const len = lens[i * NS + subset];
+            const offset = offsets[i * NS + subset];
+            const start = i - len + 1;
+            if (offset === 0) {
+                if (len === 1) {
+                    this.write_literal(input[start]);
+                    this.compressionStats.literalCount++;
                 } else {
-                    this.write_doublet(this.optimals[i].len[subset], this.optimals[i].offset[subset]);
-                    this.compressionStats.matchCount++;
+                    this.write_literals_length(len);
+                    for (let j = 0; j < len; j++) this.write_byte(input[start + j]);
+                    this.compressionStats.rleCount++;
                 }
+            } else {
+                this.write_doublet(len, offset);
+                this.compressionStats.matchCount++;
             }
         }
         this.write_end();
     }
 
     async compress(inputData, options = {}) {
-        if (inputData.length > this.MAX) {
-            throw new Error(`Input too large: ${inputData.length} bytes > ${this.MAX} bytes.`);
+        const input = inputData instanceof Uint8Array ? inputData : new Uint8Array(inputData);
+        if (input.length > this.MAX) {
+            throw new Error(`Input too large: ${input.length} bytes > ${this.MAX} bytes.`);
         }
+        if (input.length === 0) return new Uint8Array(0);
 
-        this.index_src = inputData.length;
-        this.data_src.set(inputData);
+        const n = input.length;
+        const NS = this.BIT_OFFSET_NBR;
+        const { bits, offsets, lens } = this.parse(input);
 
-        // OPTIMIZATION: Reset match heads array.
-        this.match_heads.fill(-1);
-
-        for (let i = 0; i < this.index_src; i++) {
-            for (let j = 0; j < this.BIT_OFFSET_NBR; j++) {
-                this.optimals[i].bits[j] = 0x7FFFFFFF;
-                this.optimals[i].offset[j] = 0;
-                this.optimals[i].len[j] = 0;
-            }
-        }
-
-        this.update_optimal(0, 1, 0);
-
-        let prev_match_index = -1;
-        let i = 1;
-        while (i < this.index_src) {
-            this.update_optimal(i, 1, 0);
-
-            if (this.bRLE && i >= this.RAW_MIN) {
-                let j = this.RAW_MAX;
-                if (j > i) j = i;
-
-                if (this.RAW_MIN === 1) {
-                    for (let k = j; k > this.RAW_MIN; k--) {
-                        this.update_optimal(i, k, 0);
-                    }
-                } else {
-                    for (let k = j; k >= this.RAW_MIN; k--) {
-                        this.update_optimal(i, k, 0);
-                    }
-                }
-            }
-
-            prev_match_index = this.findMatches(i, prev_match_index);
-            i++;
-        }
-
-        let bits_minimum = this.optimals[this.index_src - 1].bits[0];
         let bestSubset = 0;
-
-        this.BIT_OFFSET_NBR_ALLOWED = this.BIT_OFFSET_NBR;
-        for (let i = 0; i < this.BIT_OFFSET_NBR_ALLOWED; i++) {
-            const bits_minimum_temp = this.optimals[this.index_src - 1].bits[i];
-            if (bits_minimum_temp < bits_minimum) {
-                bits_minimum = bits_minimum_temp;
-                bestSubset = i;
+        let bitsMinimum = bits[(n - 1) * NS];
+        for (let subset = 1; subset < NS; subset++) {
+            const candidate = bits[(n - 1) * NS + subset];
+            if (candidate < bitsMinimum) {
+                bitsMinimum = candidate;
+                bestSubset = subset;
             }
         }
 
+        // Worst case is a little over one byte per input byte.
+        const savedDest = this.data_dest;
+        this.data_dest = new Uint8Array(n + (n >> 3) + 64);
         this.set_BIT_OFFSET3(bestSubset);
-        this.cleanup_optimals(bestSubset);
-        this.write_lz(bestSubset);
-
-        return new Uint8Array(this.data_dest.slice(0, this.index_dest));
+        this.write_lz(input, bestSubset, offsets, lens);
+        const result = this.data_dest.slice(0, this.index_dest);
+        this.data_dest = savedDest;
+        return result;
     }
 
     async decompress(compressedData, options = {}) {
+        if (compressedData.length === 0) return new Uint8Array(0);
+        if (compressedData.length >= this.MAX) {
+            throw new Error(`DAN3 stream too large: ${compressedData.length} bytes.`);
+        }
+        this.ensureBuffers();
         this.index_src = 0;
         this.index_dest = 0;
         this.bit_mask = 0;
         this.bit_index = 0;
 
+        this.data_src.fill(0);
         this.data_src.set(compressedData);
         const old_index_src = compressedData.length;
 
@@ -491,6 +495,9 @@ export class DAN3Codec {
             }
         }
 
+        if (this.index_dest > this.MAX) {
+            throw new Error(`DAN3 output exceeds ${this.MAX} bytes.`);
+        }
         return new Uint8Array(this.data_dest.slice(0, this.index_dest));
     }
 
