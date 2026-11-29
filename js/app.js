@@ -564,7 +564,7 @@ export class RetroCompressApp {
         }
         if (entry.state === 'done') {
             facts.push(
-                ['Unpack time', Utils.formatDuration(entry.decompressTime)],
+                ['Unpack time (JS, best run)', Utils.formatDuration(entry.decompressTime)],
                 ['CRC-32 of the packed file', Utils.formatCrc32(Utils.calculateCrc32(entry.compressed))]
             );
         }

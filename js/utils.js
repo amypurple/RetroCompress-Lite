@@ -109,9 +109,10 @@ export function formatByteCount(bytes) {
 /**
  * Format a duration
  * @param {number} ms - Duration in milliseconds
- * @returns {string} For example "0.4 ms", "310 ms" or "2.4 s"
+ * @returns {string} For example "85 \u00b5s", "3.2 ms", "310 ms" or "2.4 s"
  */
 export function formatDuration(ms) {
+    if (ms < 1) return Math.round(ms * 1000) + ' \u00b5s';
     if (ms < 10) return ms.toFixed(1) + ' ms';
     if (ms < 1000) return Math.round(ms) + ' ms';
     return (ms / 1000).toFixed(1) + ' s';

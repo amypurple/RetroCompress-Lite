@@ -26,6 +26,41 @@ function errorText(error) {
     return error && error.message ? String(error.message) : String(error);
 }
 
+const UNPACK_TIMING_BUDGET_MS = 60;
+const UNPACK_TIMING_MAX_RUNS = 200;
+
+/**
+ * Time the decoder properly. One run of a decoder that takes a fraction of a
+ * millisecond mostly measures JIT warm-up, the other workers and the
+ * browser's coarse clock. So the decoder is repeated for a short while, in
+ * batches long enough for the clock to resolve, and the fastest batch wins.
+ *
+ * @param {Object} codec
+ * @param {Uint8Array} packed
+ * @param {number} firstRunMs duration of the run that was just verified
+ * @returns {Promise<number>} milliseconds per unpack
+ */
+async function measureUnpack(codec, packed, firstRunMs) {
+    if (firstRunMs >= UNPACK_TIMING_BUDGET_MS) return firstRunMs;
+
+    let best = firstRunMs;
+    let batch = 1;
+    let runs = 0;
+    const deadline = performance.now() + UNPACK_TIMING_BUDGET_MS;
+    while (runs < UNPACK_TIMING_MAX_RUNS && performance.now() < deadline) {
+        const start = performance.now();
+        for (let i = 0; i < batch; i++) await codec.decompress(packed, {});
+        const elapsed = performance.now() - start;
+        runs += batch;
+        if (elapsed < 2) {
+            batch *= 2; // too short for the clock; time more runs together
+        } else {
+            best = Math.min(best, elapsed / batch);
+        }
+    }
+    return best;
+}
+
 /**
  * Pack `input`, unpack the result again and compare it with the input.
  * Never throws for a codec failure; the outcome is described in the result.
@@ -52,12 +87,16 @@ export async function roundTrip(codecId, input) {
     start = performance.now();
     try {
         const unpacked = toOwnedBytes(await codec.decompress(outcome.compressed, {}));
-        outcome.valid = sameBytes(unpacked, input);
-        if (!outcome.valid) outcome.error = 'Unpacked data does not match the original';
-    } catch (error) {
-        outcome.error = `Unpacking failed: ${errorText(error)}`;
-    } finally {
         outcome.decompressTime = performance.now() - start;
+        outcome.valid = sameBytes(unpacked, input);
+        if (!outcome.valid) {
+            outcome.error = 'Unpacked data does not match the original';
+        } else {
+            outcome.decompressTime = await measureUnpack(codec, outcome.compressed, outcome.decompressTime);
+        }
+    } catch (error) {
+        outcome.decompressTime = performance.now() - start;
+        outcome.error = `Unpacking failed: ${errorText(error)}`;
     }
     return outcome;
 }

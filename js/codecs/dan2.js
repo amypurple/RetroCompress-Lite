@@ -354,7 +354,10 @@ export class DAN2Codec {
     if (compressed.length > this.MAX) throw new Error(`DAN2 decode error: input exceeds ${this.MAX} bytes`);
 
     this.data_src = compressed;
-    this.data_dest = new Uint8Array(this.MAX * 2);
+    // The decode buffer is created once and reused; allocating it on every
+    // call dominated the unpack time of small files.
+    if (this.decodeBuffer === undefined) this.decodeBuffer = new Uint8Array(this.MAX * 2);
+    this.data_dest = this.decodeBuffer;
     this.index_src = 0;
     this.index_dest = 0;
     this.sourceLength = compressed.length;
