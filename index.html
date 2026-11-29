@@ -35,7 +35,7 @@
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Press+Start+2P&family=VT323&display=swap">
     <link rel="stylesheet" href="css/style.css">
-    <script type="module" src="js/main.js?v=20261129-z80-timing"></script>
+    <script type="module" src="js/main.js?v=20261129-timing-sort"></script>
 </head>
 
 <body>
@@ -103,6 +103,9 @@
                         <select id="sortSelect">
                             <option value="size">Smallest size</option>
                             <option value="unpack">Fastest unpack (this browser)</option>
+                            <option value="z80-direct">Fastest Z80: Direct to VRAM</option>
+                            <option value="z80-ram">Fastest Z80: Decode to RAM</option>
+                            <option value="z80-ram-upload">Fastest Z80: RAM + upload</option>
                             <option value="name">Name</option>
                         </select>
                     </label>

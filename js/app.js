@@ -379,6 +379,12 @@ export class RetroCompressApp {
             if (this.sortBy === 'name') return name(a).localeCompare(name(b));
             if (stateRank[a.state] !== stateRank[b.state]) return stateRank[a.state] - stateRank[b.state];
             if (a.state === 'done') {
+                if (this.sortBy.startsWith('z80-')) {
+                    const path = this.sortBy.slice(4);
+                    const left = a.z80DecodeTiming?.[path]?.totalCycles ?? Infinity;
+                    const right = b.z80DecodeTiming?.[path]?.totalCycles ?? Infinity;
+                    if (left !== right) return left - right;
+                }
                 if (this.sortBy === 'unpack' && a.decompressTime !== b.decompressTime) {
                     return a.decompressTime - b.decompressTime;
                 }

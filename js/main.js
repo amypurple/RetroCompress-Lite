@@ -12,7 +12,7 @@ import {
     disableAllCodecs
 } from './codecConfig.js';
 import { CodecPool } from './workerPool.js?v=20261129-z80-timing';
-import { RetroCompressApp } from './app.js?v=20261129-z80-timing';
+import { RetroCompressApp } from './app.js?v=20261129-timing-sort';
 import { el, formatFileSize } from './utils.js';
 
 const STORAGE_KEY = 'retrocompress.disabledCodecs';
